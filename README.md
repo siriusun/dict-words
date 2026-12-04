@@ -1,4 +1,4 @@
-# Lexi · 划词词典与复习
+<h1 style="background-color:#FDE2E2" data-bg="red">Lexi · 划词词典与复习</h1>
 
 一款运行在 Tampermonkey 中的英文学习插件，将**网页划词、句子翻译、词汇收藏与间隔复习**串成完整的学习流程。
 
