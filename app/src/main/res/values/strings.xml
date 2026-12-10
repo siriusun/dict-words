@@ -1,0 +1,3 @@
+<resources>
+    <string name="accessibility_service_description">仅接收其他应用明确暴露的文本选区事件，并通过通知提供手动查词入口。不会读取密码输入、窗口内容或在后台自动查询。</string>
+</resources>

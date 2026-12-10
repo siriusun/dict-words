@@ -1,1 +1,15 @@
-/.playwright-cli/
+.gradle/
+/build/
+/app/build/
+/local.properties
+.idea/
+*.iml
+.playwright-cli/
+captures/
+.cxx/
+.externalNativeBuild/
+*.apk
+*.aab
+*.jks
+*.keystore
+key.properties

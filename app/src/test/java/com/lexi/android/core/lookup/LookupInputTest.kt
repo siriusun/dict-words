@@ -1,0 +1,23 @@
+package com.lexi.android.core.lookup
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class LookupInputTest {
+    @Test fun normalizesWordsAndRoutesPhrasesWithoutChangingPhraseText() {
+        assertEquals("don't", LookupInput.normalize(" “DON’T,” "))
+        assertEquals("mother-in-law", LookupInput.normalize("(Mother-in-law.)"))
+        assertEquals(null, LookupInput.normalize("hello world"))
+        assertEquals(null, LookupInput.normalize("x".repeat(65)))
+        assertEquals(5, LookupInput.wordCount("The weather is good today."))
+        assertEquals(0, LookupInput.wordCount("你好，世界"))
+    }
+
+    @Test fun extractsOnlyValidSelectionRanges() {
+        assertEquals("selected", LookupInput.selectedText("prefix selected suffix", 7, 15))
+        assertEquals("selected", LookupInput.selectedText("prefix selected suffix", 15, 7))
+        assertEquals(null, LookupInput.selectedText("text", 2, 2))
+        assertEquals(null, LookupInput.selectedText("text", -1, 2))
+        assertEquals(null, LookupInput.selectedText("text", 2, 9))
+    }
+}
