@@ -1,6 +1,7 @@
 package com.lexi.android.core.sync
 
 import android.net.Uri
+import android.util.Xml
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -11,12 +12,10 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.Buffer
-import org.w3c.dom.Element
-import org.xml.sax.InputSource
+import org.xmlpull.v1.XmlPullParser
 import java.io.StringReader
 import java.net.URI
 import java.util.concurrent.TimeUnit
-import javax.xml.parsers.DocumentBuilderFactory
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -46,36 +45,74 @@ class NutstoreWebDav(private val config: SyncCredentials) {
             if (it.code != 207) throw webdavError(it.code)
             readBounded(it, MAX_BACKUP_BYTES)
         }
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-            isXIncludeAware = false
-            isExpandEntityReferences = false
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setFeature("http://xml.org/sax/features/external-general-entities", false)
-            setFeature("http://xml.org/sax/features/external-parameter-entities", false)
+        val parserInput = xml.removePrefix("\uFEFF").replaceFirst(Regex("^\\s*<\\?xml\\s+[^?]*\\?>"), "")
+        val parser = Xml.newPullParser().apply {
+            setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+            setInput(StringReader(parserInput))
         }
-        val root = factory.newDocumentBuilder().parse(InputSource(StringReader(xml))).documentElement
-        require(root.namespaceURI == DAV_NS && root.localName == "multistatus") { "坚果云返回的文件列表无效" }
+        require(parser.nextTag() == XmlPullParser.START_TAG && parser.namespace == DAV_NS && parser.name == "multistatus") {
+            "坚果云返回的文件列表无效"
+        }
         val folder = URI(folderUrl)
         val folderPath = Uri.decode(folder.rawPath)
-        val responses = root.getElementsByTagNameNS(DAV_NS, "response")
-        require(responses.length < MAX_FOLDER_ITEMS) { "同步目录条目过多，文件列表可能不完整" }
         val snapshots = linkedSetOf<String>()
-        for (index in 0 until responses.length) {
-            val resource = responses.item(index) as? Element ?: continue
-            val href = resource.child("href")?.textContent?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            val resolved = runCatching { folder.resolve(URI(href)) }.getOrNull() ?: continue
-            if (resolved.scheme != folder.scheme || !resolved.host.equals(folder.host, true) || resolved.port != folder.port ||
-                resolved.rawQuery != null || resolved.rawFragment != null) continue
-            val path = Uri.decode(resolved.rawPath)
-            if (!path.startsWith(folderPath)) continue
-            val filename = path.removePrefix(folderPath)
-            if (!SNAPSHOT_NAME.matches(filename)) continue
-            val successfulProp = resource.childrenNamed("propstat").firstOrNull {
-                it.child("status")?.textContent?.trim()?.matches(Regex("HTTP/\\S+ 200(?: .*|)")) == true
-            }?.child("prop")
-            val kind = successfulProp?.child("resourcetype") ?: error("坚果云未返回完整的快照信息")
-            if (kind.child("collection") == null) snapshots += filename
+        var responseCount = 0
+        var href: String? = null
+        var status: String? = null
+        var hasResourceType = false
+        var isCollection = false
+        var foundSuccessfulResourceType = false
+        var successfulIsCollection = false
+        var hrefText: StringBuilder? = null
+        var statusText: StringBuilder? = null
+        while (parser.next() != XmlPullParser.END_DOCUMENT) {
+            when (parser.eventType) {
+                XmlPullParser.START_TAG -> when {
+                    parser.namespace != DAV_NS -> Unit
+                    parser.name == "response" -> {
+                        responseCount++
+                        require(responseCount < MAX_FOLDER_ITEMS) { "同步目录条目过多，文件列表可能不完整" }
+                        href = null
+                        foundSuccessfulResourceType = false
+                        successfulIsCollection = false
+                    }
+                    parser.name == "href" -> hrefText = StringBuilder()
+                    parser.name == "propstat" -> {
+                        status = null
+                        hasResourceType = false
+                        isCollection = false
+                    }
+                    parser.name == "status" -> statusText = StringBuilder()
+                    parser.name == "resourcetype" -> hasResourceType = true
+                    parser.name == "collection" -> isCollection = true
+                }
+                XmlPullParser.TEXT -> {
+                    hrefText?.append(parser.text)
+                    statusText?.append(parser.text)
+                }
+                XmlPullParser.END_TAG -> if (parser.namespace == DAV_NS) when (parser.name) {
+                    "href" -> { href = hrefText?.toString()?.trim(); hrefText = null }
+                    "status" -> { status = statusText?.toString()?.trim(); statusText = null }
+                    "propstat" -> if (status?.matches(Regex("HTTP/\\S+ 200(?: .*|)")) == true && hasResourceType) {
+                        foundSuccessfulResourceType = true
+                        successfulIsCollection = isCollection
+                    }
+                    "response" -> {
+                        val resolved = href?.let { runCatching { folder.resolve(URI(it)) }.getOrNull() }
+                        if (resolved != null && resolved.scheme == folder.scheme && resolved.host.equals(folder.host, true) &&
+                            resolved.port == folder.port && resolved.rawQuery == null && resolved.rawFragment == null) {
+                            val path = Uri.decode(resolved.rawPath)
+                            if (path.startsWith(folderPath)) {
+                                val filename = path.removePrefix(folderPath)
+                                if (SNAPSHOT_NAME.matches(filename)) {
+                                    check(foundSuccessfulResourceType) { "坚果云未返回完整的快照信息" }
+                                    if (!successfulIsCollection) snapshots += filename
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         return snapshots.sorted()
     }
@@ -125,21 +162,6 @@ class NutstoreWebDav(private val config: SyncCredentials) {
         }
         require(buffer.size <= limit) { "坚果云响应超过 32 MiB" }
         return buffer.readUtf8()
-    }
-
-    private fun Element.child(name: String): Element? {
-        val nodes = childNodes
-        for (index in 0 until nodes.length) {
-            val element = nodes.item(index) as? Element ?: continue
-            if (element.namespaceURI == DAV_NS && element.localName == name) return element
-        }
-        return null
-    }
-
-    private fun Element.childrenNamed(name: String): List<Element> {
-        val nodes = childNodes
-        return (0 until nodes.length).mapNotNull { nodes.item(it) as? Element }
-            .filter { it.namespaceURI == DAV_NS && it.localName == name }
     }
 
     private fun webdavError(status: Int) = when (status) {

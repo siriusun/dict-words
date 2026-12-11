@@ -20,6 +20,9 @@ class ReviewQueuePlannerTest {
                 now + 120_000, 2)
             assertEquals(listOf("first", "second"), queue.cards.map { it.word })
             assertEquals(1, queue.newLeft)
+            val waiting = ReviewQueuePlanner.plan(listOf(row("study", learning)), now, 2)
+            assertEquals(emptyList<CardRow>(), waiting.cards)
+            assertEquals(learning.dueAt, waiting.nextAvailableAt)
         } finally {
             TimeZone.setDefault(oldZone)
         }
@@ -44,7 +47,7 @@ class ReviewQueuePlannerTest {
         }
     }
 
-    @Test fun reviewTodayCountsTowardTheDailyNewLimitForExistingCards() {
+    @Test fun reviewingAnExistingCardDoesNotUseANewSlot() {
         val oldZone = TimeZone.getDefault()
         TimeZone.setDefault(TimeZone.getTimeZone("UTC"))
         try {
@@ -53,8 +56,8 @@ class ReviewQueuePlannerTest {
             val reviewedToday = FsrsScheduler.schedule(oldReview, ReviewRating.Good, now)
             val fresh = BackupCodec.newCard("fresh", now + 1)
             val queue = ReviewQueuePlanner.plan(listOf(row("study", reviewedToday), row("study", fresh)), now + 60_000, 1)
-            assertEquals(0, queue.newLeft)
-            assertEquals(emptyList<String>(), queue.cards.map { it.word })
+            assertEquals(1, queue.newLeft)
+            assertEquals(listOf("fresh"), queue.cards.map { it.word })
         } finally {
             TimeZone.setDefault(oldZone)
         }

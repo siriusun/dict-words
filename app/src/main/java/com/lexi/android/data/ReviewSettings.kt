@@ -6,6 +6,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -18,6 +19,10 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
 private val Context.reviewStore by preferencesDataStore(name = "review_settings")
+
+enum class AppTheme(val label: String) {
+    System("跟随系统"), Light("浅色"), Dark("深色")
+}
 
 data class ReviewSettings(
     val newPerDay: Int = 20,
@@ -33,6 +38,14 @@ data class ReviewSettings(
 }
 
 class ReviewSettingsRepository(private val context: Context) {
+    val theme: Flow<AppTheme> = context.reviewStore.data.map { values ->
+        AppTheme.entries.firstOrNull { it.name == values[THEME] } ?: AppTheme.System
+    }
+
+    suspend fun setTheme(theme: AppTheme) {
+        context.reviewStore.edit { it[THEME] = theme.name }
+    }
+
     val settings: Flow<ReviewSettings> = context.reviewStore.data.map { values ->
         val newPerDay = values[NEW_PER_DAY] ?: 20
         val retention = values[RETENTION] ?: 0.9
@@ -77,6 +90,7 @@ class ReviewSettingsRepository(private val context: Context) {
     }
 
     private companion object {
+        val THEME = stringPreferencesKey("app_theme")
         val NEW_PER_DAY = intPreferencesKey("new_per_day")
         val RETENTION = doublePreferencesKey("retention")
         val REVERSE_CARDS = booleanPreferencesKey("reverse_cards")

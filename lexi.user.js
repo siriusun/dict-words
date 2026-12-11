@@ -2814,16 +2814,19 @@ SOFTWARE.
       if (!groups.has(event.word)) groups.set(event.word, []);
       groups.get(event.word).push(event);
     }
-    return [...groups].map(([word, records]) => {
+    return sortHistoryGroups([...groups].map(([word, records]) => {
       const history = ordered(records);
       return { word, events: history, latestAt: history[0].at, firstAt: history.at(-1).at };
-    }).sort((a, b) => {
+    }), order);
+  };
+  function sortHistoryGroups(groups, order) {
+    return groups.sort((a, b) => {
       if (order === 'count' && a.events.length !== b.events.length) return b.events.length - a.events.length;
       if (order === 'old' && a.firstAt !== b.firstAt) return a.firstAt - b.firstAt;
       if (order !== 'old' && a.latestAt !== b.latestAt) return b.latestAt - a.latestAt;
       return a.word.localeCompare(b.word);
     });
-  };
+  }
   if (typeof window === 'undefined') {
     loadMemory();
     module.exports = { normalize, classifyQuery, schedule, scheduleAll, migrateStudy, createStudy, reviewInterval, csv, dictionary, validateBackup, mergeBackup, ordered, groupHistory, audioUrl, translationSource, translationChunks, youdaoTranslation, youdaoExamples, youdaoPhonetic, datamusePhonetic, youdaoWordForms,
@@ -2855,13 +2858,21 @@ SOFTWARE.
   const snapshot = () => ({
     ...learningSnapshot(), exportedAt: new Date().toISOString(), settings: cleanSettings(get('settings', {})), siteRules: readSiteRules()
   });
+  function sameStoredValue(left, right) {
+    if (left === right) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object' ||
+        Array.isArray(left) !== Array.isArray(right)) return false;
+    const keys = Object.keys(left);
+    return keys.length === Object.keys(right).length &&
+      keys.every(key => Object.hasOwn(right, key) && sameStoredValue(left[key], right[key]));
+  }
   function writeLearningData(data, previous) {
     let changed = false;
     for (const [field, type, id] of [['words', 'word', 'word'], ['history', 'event', 'id'],
       ['book', 'study', 'word'], ['recall', 'recall', 'word']]) {
       const before = new Map((previous?.[field] || []).map(item => [item[id], item]));
       for (const item of data[field]) {
-        if (JSON.stringify(before.get(item[id])) === JSON.stringify(item)) continue;
+        if (sameStoredValue(before.get(item[id]), item)) continue;
         put(type + ':' + item[id], item);
         changed = true;
       }
@@ -3309,12 +3320,12 @@ SOFTWARE.
     .compact .studio{width:min(600px,100%);height:var(--panel-height);border-radius:18px;grid-template:auto minmax(0,1fr) / minmax(0,1fr);outline:none;font-size:13px;line-height:1.5}
     .compact .sidebar{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:2px;overflow:visible;padding:4px 6px;border-right:0;border-bottom:1px solid var(--line)}
     .compact .sidebar .logo,.compact .sidebar .muted,.compact .sidebar .footnote{display:none}
-    .compact .tab{min-height:40px;padding:0 2px;text-align:center;font-size:12px}
+    .compact .tab{min-height:44px;padding:0 2px;text-align:center;font-size:12px}
     .compact .top{padding:4px 8px;gap:4px}.compact .search input{padding:7px 8px;font-size:16px;line-height:1.5}.compact .search input::placeholder{font-size:13px}
     .compact .button,.compact .icon{min-height:36px}.compact .button{padding:5px 10px;font-size:13px}.compact .icon{min-width:36px}
     .compact .review-sync{min-height:44px;font-size:12px}
     .compact .top .search{padding-right:5px}.compact .top .search-button{padding:0}
-    .compact .top .close-studio{width:36px;height:36px}
+    .compact .top .close-studio{width:44px;height:44px}
     .compact .selection-action{display:flex;align-items:center;gap:10px;width:min(340px,calc(var(--visible-width) - 24px));max-width:calc(var(--visible-width) - 24px);min-height:60px;padding:7px;border:1px solid var(--line);border-radius:18px;background:var(--surface);color:var(--ink);box-shadow:0 12px 30px #102a2030,0 2px 6px #102a2015;text-align:left;transform:scale(var(--ui-scale)) translateY(calc(0px - env(safe-area-inset-bottom)));transform-origin:top left}
     .compact .word-choice{width:min(340px,calc(var(--visible-width) - 24px));transform:scale(var(--ui-scale)) translateY(calc(0px - env(safe-area-inset-bottom)));transform-origin:top left}
     .compact .selection-action:hover{background:var(--surface);filter:none}
@@ -3354,7 +3365,7 @@ SOFTWARE.
     .compact .translation{padding:10px;margin-top:10px}.compact .translation-copy{line-height:1.65}
     .compact .source{margin-top:12px;padding-top:8px}.compact .lookup-bar{margin-bottom:10px}
     .compact .review{margin:10px auto}.compact .review .word{font-size:32px;margin:12px 0 8px}.compact .review-answer{margin:14px 0}
-    .compact .review-grades{gap:6px}.compact .review-grades .button{padding-inline:0}
+    .compact .review-grades{gap:6px}.compact .review-grades .button{min-height:44px;padding-inline:0}
     .compact .review-grade-guide{padding:10px 12px}
     .compact .recall-prompt{padding:10px;margin:14px 0 6px}
     .compact .stats{gap:6px;margin:12px 0}.compact .stat{min-width:90px;padding:8px}.compact .stat strong{font-size:26px}
@@ -3467,7 +3478,8 @@ SOFTWARE.
   let readingMarker = null;
   let readingMarkerTimer;
   let readingFadeTimer;
-  const readingObserver = typeof MutationObserver === 'function' ? new MutationObserver(updateReadingMarker) : null;
+  let readingFrame = null;
+  const readingObserver = typeof MutationObserver === 'function' ? new MutationObserver(scheduleReadingMarkerUpdate) : null;
   main.append(top, view);
   studio.append(sidebar, main);
   overlay.append(studio);
@@ -3514,6 +3526,10 @@ SOFTWARE.
     if (host.isConnected) message(value); else alert(value);
   };
   function clearReadingMarker() {
+    if (readingFrame !== null) {
+      window.cancelAnimationFrame(readingFrame);
+      readingFrame = null;
+    }
     clearTimeout(readingMarkerTimer);
     clearTimeout(readingFadeTimer);
     readingObserver?.disconnect();
@@ -3566,6 +3582,14 @@ SOFTWARE.
       });
       return mark;
     }));
+  }
+  function scheduleReadingMarkerUpdate() {
+    if (!readingMarker || readingFrame !== null) return;
+    if (!window.requestAnimationFrame) { updateReadingMarker(); return; }
+    readingFrame = window.requestAnimationFrame(() => {
+      readingFrame = null;
+      updateReadingMarker();
+    });
   }
   function holdReadingMarker() {
     if (!readingMarker) return;
@@ -4810,7 +4834,7 @@ SOFTWARE.
     return node;
   }
   function historyRecords(word) {
-    return ordered(all('event').filter(item => item.word === word));
+    return historicalGroups().byWord.get(word)?.events || [];
   }
   function historyFootprint(word, onDelete, label) {
     const records = historyRecords(word);
@@ -4905,6 +4929,7 @@ SOFTWARE.
   }
 
   function render() {
+    historyCache = undefined;
     resetInternalLookup();
     cancelInternalSelection();
     librarySheet?.dispose();
@@ -4926,6 +4951,19 @@ SOFTWARE.
     renderLibrary();
   }
   const PAGE_SIZE = 50;
+  let historyCache;
+  function historicalGroups() {
+    const revision = get('revision', null);
+    if (!historyCache || historyCache.revision !== revision) {
+      const events = all('event');
+      const groups = groupHistory(events);
+      historyCache = {
+        revision, count: events.length, byWord: new Map(groups.map(group => [group.word, group])),
+        orders: new Map([['new', groups]])
+      };
+    }
+    return historyCache;
+  }
   function createPager(className, move) {
     const node = el('div', 'scope-pagination' + (className ? ' ' + className : ''));
     const label = el('span', 'meta');
@@ -5144,12 +5182,15 @@ SOFTWARE.
       }
     }
     function drawList() {
-      const history = isBook ? [] : all('event');
+      const history = isBook ? null : historicalGroups();
+      if (history && !history.orders.has(historyOrder)) {
+        history.orders.set(historyOrder, sortHistoryGroups([...history.orders.get('new')], historyOrder));
+      }
       const records = isBook
         ? all('study').sort((a, b) => b.addedAt - a.addedAt || a.word.localeCompare(b.word))
-        : groupHistory(history, historyOrder);
+        : history.orders.get(historyOrder);
       subheading.textContent = isBook ? `${records.length} 个词 · 收藏的词会进入复习`
-        : `${records.length} 个词 · ${history.length} 次查询`;
+        : `${records.length} 个词 · ${history.count} 次查询`;
       list.replaceChildren();
       const filter = state.filter.trim().toLowerCase();
       matches = records.filter(item => item.word.includes(filter));
@@ -5580,16 +5621,20 @@ SOFTWARE.
     const incoming = validateBackup(parsed);
     function prepare() {
       const local = snapshot();
+      let siteRules = local.siteRules;
       if (restoreRules) {
         const combined = new Map([...local.siteRules, ...incoming.siteRules].map(rule => [ruleKey(rule), rule]));
-        validateSiteRules([...combined.values()]);
+        siteRules = validateSiteRules([...combined.values()]);
       }
       const retention = local.settings.retention;
       const summary = { added: 0, replayed: 0, incomplete: 0, unchangedLog: 0 };
       const merged = mergeBackup(local, incoming, retention, summary);
+      const backup = { schemaVersion: 3, ...merged, settings: local.settings, siteRules, exportedAt: local.exportedAt };
+      validateBackup(backup);
+      checkBackupSize(new Blob([JSON.stringify(backup)]).size);
       const details = `新增进度：${summary.added} 张\n合并并重放：${summary.replayed} 张\n日志不全，保留较新进度：${summary.incomplete} 张\n无需重放，保留较新进度：${summary.unchangedLog} 张` +
         (summary.replayed ? `\n重放使用本机目标记得率 ${Math.round(retention * 100)}%，可能改变下次复习日期。` : '');
-      return { merged, details };
+      return { local, merged, details };
     }
     const { details } = prepare();
     const reverseCount = incoming.recall.length ? `（含 ${incoming.recall.length} 个反向卡进度）` : '';
@@ -5599,14 +5644,20 @@ SOFTWARE.
     if (latest.details !== details) throw new Error('确认期间本机复习进度或设置已变化，未导入数据，请重新选择备份');
     const { merged } = latest;
     try {
-      writeLearningData(merged);
+      writeLearningData(merged, latest.local);
       if (restoreRules) {
         for (const rule of incoming.siteRules) put(ruleKey(rule), rule);
         syncSite();
         put('scope-revision', crypto.randomUUID());
       }
       notify(); review.reset(); render(); message('合并完成，重复历史已去重');
-    } catch { throw new Error('写入中断，部分记录可能已导入；原记录未主动删除，可再次导入继续合并'); }
+    } catch {
+      try { notify(); } catch { /* Storage may still be unavailable. */ }
+      if (restoreRules) {
+        try { syncSite(); put('scope-revision', crypto.randomUUID()); } catch { /* Retry with the next refresh. */ }
+      }
+      throw new Error('写入中断，部分记录可能已导入；原记录未主动删除，可再次导入继续合并');
+    }
   }
   function renderSites() {
     view.append(el('h1', 'heading', '网页管理'), el('p', 'subheading', '默认启用，按页面或域名记录禁用范围'));
@@ -5969,7 +6020,7 @@ SOFTWARE.
   visualViewport?.addEventListener('resize', onVisualViewportChange);
   visualViewport?.addEventListener('scroll', onVisualViewportChange);
   document.addEventListener('scroll', () => {
-    updateReadingMarker();
+    scheduleReadingMarkerUpdate();
     if (pendingWordChoice) scheduleSelectionActionUpdate();
   }, true);
   document.addEventListener('pointerdown', event => {

@@ -15,6 +15,21 @@ const study = { word: 'test', addedAt: now, updatedAt: now, dueAt: now, stage: 0
 const event = { word: 'test', id: '12345678-1234-4123-8123-123456789012', at: now };
 const backup = () => structuredClone({ schemaVersion: 1, words: [word], history: [event], book: [study] });
 
+test('the shared Android backup preserves context and applies the first-review quota after replay', () => {
+  const shared = validateBackup(require('./fixtures/shared-review.json'));
+  const first = shared.history[0].at;
+  const later = first + DAY;
+  const initial = createStudy('vector', first);
+  const left = schedule(initial, 'good', first);
+  const right = schedule(initial, 'easy', later);
+  const merged = mergeBackup({ ...shared, book: [left] }, { ...shared, book: [right] }, 0.9);
+  const roundtrip = validateBackup({ schemaVersion: 3, ...merged });
+  assert.equal(roundtrip.history[0].context, 'The vector points east.');
+  assert.deepEqual(roundtrip.book[0].log.map(entry => entry.rating), [3, 4]);
+  const cards = [...roundtrip.book, createStudy('matrix', first)].map(record => ({ word: record.word, record, kind: 'study' }));
+  assert.deepEqual(planReview(cards, later, { newPerDay: 1 }).round.map(item => item.word), ['matrix']);
+});
+
 test('page rules ignore query and ordinary anchors but retain exact paths, origins and hash routes', () => {
   const rule = { type: 'page', value: 'https://docs.example.com/article/123' };
   for (const address of [rule.value, rule.value + '?share=secret#heading']) {

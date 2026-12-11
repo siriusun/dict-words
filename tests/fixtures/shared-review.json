@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 3,
+  "words": [
+    {"word":"vector","fetchedAt":1794441600000,"phonetic":"","meanings":[{"partOfSpeech":"noun","definitions":[{"definition":"A quantity.","example":""}]}]},
+    {"word":"matrix","fetchedAt":1794441600000,"phonetic":"","meanings":[{"partOfSpeech":"noun","definitions":[{"definition":"A rectangular array.","example":""}]}]}
+  ],
+  "history": [
+    {"id":"fixture-vector-01","word":"vector","at":1794441600000,"context":"The vector points east.","title":"Fixture","sourceUrl":"https://example.com/lesson"}
+  ],
+  "book": [],
+  "recall": []
+}

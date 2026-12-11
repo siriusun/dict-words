@@ -86,8 +86,13 @@ object BackupCodec {
     private val wordPattern = Regex("[a-z]+(?:[-'][a-z]+)*")
     private val eventIdPattern = Regex("[a-zA-Z0-9-]{10,80}")
 
+    private const val MAX_BYTES = 32 * 1024 * 1024
+
+    fun readBounded(input: java.io.InputStream): ByteArray =
+        input.readNBytes(MAX_BYTES + 1).also { require(it.size <= MAX_BYTES) { "备份超过 32 MiB" } }
+
     fun parse(content: String): ImportPreview {
-        require(content.toByteArray(Charsets.UTF_8).size <= 32 * 1024 * 1024) { "备份超过 32 MiB" }
+        require(content.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) { "备份超过 32 MiB" }
         val root = json.parseToJsonElement(content).jsonObject
         var backup = json.decodeFromString<LexiBackup>(content)
         require(backup.schemaVersion in 1..3) { "不支持 schemaVersion ${backup.schemaVersion}" }

@@ -7,21 +7,28 @@ import android.app.Activity
 import android.os.Bundle
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
@@ -30,9 +37,19 @@ import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Style
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.IconButton
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -65,9 +82,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -78,6 +98,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.view.WindowInsetsControllerCompat
@@ -86,6 +107,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.lexi.android.data.BackupCodec
 import com.lexi.android.data.BackupRepository
+import com.lexi.android.data.ImportPreview
 import com.lexi.android.data.HistoryEvent
 import com.lexi.android.data.LexiDatabase
 import com.lexi.android.data.HistoryRow
@@ -98,6 +120,10 @@ import com.lexi.android.data.StudyCard
 import com.lexi.android.data.ReviewRepository
 import com.lexi.android.data.HistoryRepository
 import com.lexi.android.data.ReviewSettings
+import com.lexi.android.data.AppTheme
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import com.lexi.android.data.ReviewSettingsRepository
 import com.lexi.android.core.review.FsrsScheduler
 import com.lexi.android.core.platform.PronunciationPlayer
@@ -111,6 +137,12 @@ import com.lexi.android.core.sync.SyncCredentialsStore
 import com.lexi.android.entry.SelectionAccessibilityService
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 
 class MainActivity : ComponentActivity() {
     private var incomingText by mutableStateOf("")
@@ -175,30 +207,54 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
     val repository = remember { BackupRepository(database) }
     val settingsRepository = remember { ReviewSettingsRepository(context) }
     val settings by settingsRepository.settings.collectAsState(initial = ReviewSettings())
+    val theme by settingsRepository.theme.collectAsState(initial = AppTheme.System)
     val syncCredentialsStore = remember { SyncCredentialsStore(context) }
     val credentials by syncCredentialsStore.credentials.collectAsState(initial = null)
     val syncService = remember { NutstoreSyncService(repository, syncCredentialsStore) }
     val scope = rememberCoroutineScope()
     var section by rememberSaveable { mutableStateOf(Section.Today.name) }
-    var importedJson by remember { mutableStateOf("") }
+    var preview by remember { mutableStateOf<ImportPreview?>(null) }
+    var importError by remember { mutableStateOf("") }
+    var importJob by remember { mutableStateOf<Job?>(null) }
+    var importing by remember { mutableStateOf(false) }
     var searchRequestId by rememberSaveable { mutableStateOf(0) }
     var includeImportedSettings by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var syncBusy by remember { mutableStateOf(false) }
     var initialQuery by rememberSaveable { mutableStateOf(startQuery) }
+    var fromLibrary by rememberSaveable { mutableStateOf(false) }
+    val libraryState = rememberSaveableStateHolder()
+    BackHandler(fromLibrary && section == Section.Search.name) {
+        fromLibrary = false
+        section = Section.Library.name
+    }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         message = if (granted) "选区通知已允许" else "通知未允许，可继续使用文本选择菜单和分享"
     }
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) scope.launch {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    ?: error("无法读取所选文件")
-            }.onSuccess { importedJson = it }.onFailure { message = it.message ?: "读取失败" }
+        if (uri != null && !importing) {
+            importJob?.cancel()
+            preview = null
+            importError = ""
+            includeImportedSettings = false
+            importJob = scope.launch {
+                try {
+                    val bytes = withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { BackupCodec.readBounded(it) }
+                            ?: error("无法读取所选文件")
+                    }
+                    preview = withContext(Dispatchers.Default) { BackupCodec.parse(bytes.decodeToString(throwOnInvalidSequence = true)) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    importError = failure.message ?: "读取失败"
+                }
+            }
         }
     }
     LaunchedEffect(incomingRequestId) {
         if (startQuery.isNotBlank() || source.isNotBlank()) {
+            fromLibrary = false
             initialQuery = startQuery
             searchRequestId++
             section = Section.Search.name
@@ -207,29 +263,33 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) scope.launch {
             runCatching {
-                val json = BackupCodec.encode(repository.export(settings.toBackupJson()))
-                context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
-                    ?: error("无法写入所选文件")
+                val json = withContext(Dispatchers.Default) { repository.exportEncoded(settings.toBackupJson()) }
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.bufferedWriter(Charsets.UTF_8)?.use { it.write(json) }
+                        ?: error("无法写入所选文件")
+                }
             }.onSuccess { message = "备份已导出" }.onFailure { message = it.message ?: "导出失败" }
         }
     }
 
-    val preview = remember(importedJson) { runCatching { BackupCodec.parse(importedJson) }.getOrNull() }
-    LaunchedEffect(importedJson) { includeImportedSettings = false }
     val wide = LocalConfiguration.current.screenWidthDp >= 600
-    val dark = androidx.compose.foundation.isSystemInDarkTheme()
+    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val dark = theme == AppTheme.Dark || (theme == AppTheme.System && systemDark)
     val colors = if (dark) darkColorScheme(
         primary = Color(0xFF86D7B8), onPrimary = Color(0xFF00382D),
+        primaryContainer = Color(0xFF86D7B8), onPrimaryContainer = Color(0xFF00382D),
         secondary = Color(0xFFFFB77C), onSecondary = Color(0xFF482300),
         tertiary = Color(0xFFAEC6FF), onTertiary = Color(0xFF152F60),
         secondaryContainer = Color(0xFF234A3D), onSecondaryContainer = Color(0xFFD7F4E6),
         background = Color(0xFF101918), surface = Color(0xFF101918), surfaceContainer = Color(0xFF16211F),
     ) else lightColorScheme(
         primary = Color(0xFF176B57), onPrimary = Color.White,
+        primaryContainer = Color(0xFFDDEFE7), onPrimaryContainer = Color(0xFF174B3B),
         secondary = Color(0xFF9D4D2F), onSecondary = Color.White,
         tertiary = Color(0xFF3D5D91), onTertiary = Color.White,
         secondaryContainer = Color(0xFFD8ECE5), onSecondaryContainer = Color(0xFF123E32),
-        background = Color(0xFFF5F7F6), surface = Color(0xFFF5F7F6), surfaceContainer = Color(0xFFEEF2F0),
+        background = Color.White, surface = Color.White, surfaceContainer = Color(0xFFF4F6F5),
+        surfaceVariant = Color(0xFFE7EFEB), onSurfaceVariant = Color(0xFF41524B),
     )
     val lifecycleOwner = LocalLifecycleOwner.current
     var accessibilityEnabled by remember { mutableStateOf(isAccessibilityEnabled(context)) }
@@ -252,13 +312,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
         Scaffold(
             topBar = {
                 TopAppBar(
-                    title = {
-                        Column {
-                            Text("Lexi", style = MaterialTheme.typography.titleSmall)
-                            Text(Section.valueOf(section).label, style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary)
-                        }
-                    },
+                    title = { Text(Section.valueOf(section).label) },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.surface),
                 )
             },
@@ -267,8 +321,8 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                     Section.entries.forEach { item ->
                         NavigationBarItem(
                             selected = section == item.name,
-                            onClick = { section = item.name },
-                            icon = { Icon(item.icon(), contentDescription = item.label) },
+                            onClick = { if (section != item.name) fromLibrary = false; section = item.name },
+                            icon = { Icon(item.icon(), contentDescription = null) },
                             label = { Text(item.label) },
                         )
                     }
@@ -280,31 +334,47 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                     Section.entries.forEach { item ->
                         NavigationRailItem(
                             selected = section == item.name,
-                            onClick = { section = item.name },
-                            icon = { Icon(item.icon(), contentDescription = item.label) },
+                            onClick = { if (section != item.name) fromLibrary = false; section = item.name },
+                            icon = { Icon(item.icon(), contentDescription = null) },
                             label = { Text(item.label) },
                             alwaysShowLabel = true,
                         )
                     }
                 }
-                Column(Modifier.weight(1f).fillMaxSize().padding(horizontal = if (wide) 28.dp else 20.dp, vertical = 12.dp)) {
+                androidx.compose.foundation.layout.Box(Modifier.weight(1f).fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                val width = if (section == Section.Library.name) Modifier else Modifier.widthIn(max = 760.dp)
+                Column(width.fillMaxSize().padding(horizontal = if (wide) 28.dp else 20.dp, vertical = 12.dp)) {
                     when (Section.valueOf(section)) {
-                        Section.Today -> TodayPage(database, settings, onReview = { section = Section.Review.name })
+                        Section.Today -> Column(Modifier.verticalScroll(rememberScrollState())) {
+                            TodayPage(database, settings,
+                                onReview = { section = Section.Review.name },
+                                onSearch = { section = Section.Search.name })
+                        }
                         Section.Search -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                            SearchPage(database, initialQuery, source, reviewBeforeLookup, searchRequestId,
+                            if (fromLibrary) TextButton(onClick = {
+                                fromLibrary = false
+                                section = Section.Library.name
+                            }) { Text("返回词库") }
+                            SearchPage(database, initialQuery, if (fromLibrary) "" else source,
+                                !fromLibrary && reviewBeforeLookup, searchRequestId, fromLibrary,
                                 onQueryConsumed = { initialQuery = "" })
                         }
-                        Section.Library -> LibraryPage(database, onLookup = { word ->
-                            initialQuery = word
-                            searchRequestId++
-                            section = Section.Search.name
-                        })
+                        Section.Library -> libraryState.SaveableStateProvider(Section.Library.name) {
+                            LibraryPage(database, onLookup = { word ->
+                                fromLibrary = true
+                                initialQuery = word
+                                searchRequestId++
+                                section = Section.Search.name
+                            })
+                        }
                         Section.Review -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             ReviewPage(database, settings)
                         }
                         Section.Settings -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             SettingsPage(
                         settings = settings,
+                        theme = theme,
+                        onThemeChange = { value -> scope.launch { settingsRepository.setTheme(value) } },
                         onNewPerDayChange = { value -> scope.launch { settingsRepository.setNewPerDay(value) } },
                         onRetentionChange = { value -> scope.launch { settingsRepository.setRetention(value) } },
                         onReverseChange = { value -> scope.launch { settingsRepository.setReverseCards(value) } },
@@ -347,18 +417,23 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                                         message = "同步完成：新增词条 ${result.summary.wordsAdded}、历史 ${result.summary.historyAdded}、重放 ${result.summary.progressReplayed}、保留较新 ${result.summary.progressKeptNewer}、日志不完整 ${result.summary.progressIncomplete}、远端快照 ${result.remoteSnapshots}" +
                                             if (result.cleanupPending) "；旧快照未完全清理" else ""
                                     }
-                                    .onFailure { message = it.message ?: "同步失败" }
+                                    .onFailure { error ->
+                                        val cause = generateSequence(error) { it.cause }.last()
+                                        message = cause.message?.takeIf(String::isNotBlank)
+                                            ?: "同步失败（${cause.javaClass.simpleName}）"
+                                    }
                                 syncBusy = false
                             }
                         },
                         message = message,
                         preview = preview?.summary,
-                        error = if (importedJson.isNotBlank() && preview == null) "文件格式无效或字段不符合 schema v3" else "",
-                        onImport = { importPicker.launch(arrayOf("application/json", "text/json")) },
+                        error = importError,
+                        onImport = { if (!importing) importPicker.launch(arrayOf("application/json", "text/json")) },
                         onExport = { exportPicker.launch("lexi-backup.json") },
                         onConfirmImport = {
                             val checked = preview
-                            if (checked != null) scope.launch {
+                            if (checked != null && !importing) scope.launch {
+                                importing = true
                                 try {
                                     val result = repository.import(checked.backup, settings.retention)
                                     message = "导入完成。新增词条 ${result.summary.wordsAdded}，新增历史 ${result.summary.historyAdded}，重放进度 ${result.summary.progressReplayed}"
@@ -370,15 +445,20 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                                             message += "；学习数据已导入，复习设置未应用：${failure.message ?: "保存失败"}"
                                         }
                                     }
+                                    preview = null
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
                                 } catch (failure: Exception) {
                                     message = failure.message ?: "导入失败，未写入数据"
+                                } finally {
+                                    importing = false
                                 }
-                                importedJson = ""
                             }
                         },
                             )
                         }
                     }
+                }
                 }
             }
         }
@@ -386,31 +466,33 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
 }
 
 @Composable
-private fun TodayPage(database: LexiDatabase, settings: ReviewSettings, onReview: () -> Unit) {
+private fun TodayPage(database: LexiDatabase, settings: ReviewSettings, onReview: () -> Unit, onSearch: () -> Unit) {
     var queue by remember { mutableStateOf(ReviewQueuePlanner.plan(emptyList(), System.currentTimeMillis(), settings.newPerDay)) }
     LaunchedEffect(database, settings) {
-        queue = ReviewQueuePlanner.plan(database.dao().cards("study"), System.currentTimeMillis(), settings.newPerDay,
-            database.dao().cards("recall"), settings.reverseCards)
+        queue = loadReviewQueue(database, settings)
     }
-    Text("今天", style = MaterialTheme.typography.headlineMedium)
-    Spacer(Modifier.height(18.dp))
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Column {
+    LexiCard(Modifier.fillMaxWidth()) {
+    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        Column(Modifier.weight(1f)) {
             Text("到期复习", style = MaterialTheme.typography.labelLarge)
             Text("${queue.dueReviews + queue.dueLearning} 张", style = MaterialTheme.typography.headlineSmall)
         }
-        Column {
+        Column(Modifier.weight(1f)) {
             Text("生词", style = MaterialTheme.typography.labelLarge)
             Text("${queue.newLeft} 张可学", style = MaterialTheme.typography.headlineSmall)
         }
     }
-    Text("今日新词 ${queue.newToday}/${settings.newPerDay} · 目标记得率 ${"%.0f".format(settings.retention * 100)}%",
-        modifier = Modifier.padding(top = 10.dp))
-    Spacer(Modifier.height(18.dp))
-    Button(onClick = onReview, enabled = queue.cards.isNotEmpty()) { Text("开始复习") }
-    Spacer(Modifier.height(28.dp))
-    Text("下一步", style = MaterialTheme.typography.titleMedium)
-    Text("从其他应用选择文字，或在查词页输入单词。收藏的词会进入本地词库。", modifier = Modifier.padding(top = 8.dp))
+    if (queue.cards.isNotEmpty()) LexiButton(onClick = onReview, modifier = Modifier.fillMaxWidth()) { Text("开始复习") }
+    else Text("当前没有待学卡片", style = MaterialTheme.typography.bodyMedium)
+    }
+    }
+    OutlinedButton(onClick = onSearch, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) { Text("查词或翻译") }
+}
+
+private suspend fun loadReviewQueue(database: LexiDatabase, settings: ReviewSettings) = withContext(Dispatchers.Default) {
+    ReviewQueuePlanner.plan(database.dao().cards("study"), System.currentTimeMillis(), settings.newPerDay,
+        database.dao().cards("recall"), settings.reverseCards)
 }
 
 @Composable
@@ -420,6 +502,7 @@ private fun SearchPage(
     source: String,
     reviewBeforeLookup: Boolean,
     requestId: Int,
+    fromLibrary: Boolean,
     onQueryConsumed: () -> Unit,
 ) {
     var query by rememberSaveable { mutableStateOf(startQuery) }
@@ -429,13 +512,16 @@ private fun SearchPage(
     var phraseProvider by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var detail by remember { mutableStateOf("") }
+    var favorite by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val pronunciationPlayer = remember(context) { PronunciationPlayer(context) }
     DisposableEffect(pronunciationPlayer) { onDispose { pronunciationPlayer.close() } }
     val lookupService = remember { LookupService() }
     val translationService = remember { TranslationService() }
-    suspend fun performLookup(raw: String) {
+    var activeRequest by remember { mutableStateOf<Job?>(null) }
+    var requestGeneration by remember { mutableStateOf(0) }
+    suspend fun performLookup(raw: String, recordHistory: Boolean = true) {
         busy = true
         detail = raw.trim()
         cached = null
@@ -448,6 +534,7 @@ private fun SearchPage(
                 LookupInput.normalize(detail) == null && LookupInput.wordCount(detail) < 2 -> "请输入英文单词或短语"
                 LookupInput.normalize(detail) == null -> {
                     val translated = translationService.translate(detail)
+                    coroutineContext.ensureActive()
                     phraseTranslation = translated.text
                     phraseProvider = translated.provider
                     ""
@@ -456,14 +543,20 @@ private fun SearchPage(
                     val word = requireNotNull(LookupInput.normalize(detail))
                     val previous = database.dao().word(word)?.let { BackupCodec.decodeWord(it.payloadJson) }
                     val found = previous ?: lookupService.lookup(word).also {
+                        coroutineContext.ensureActive()
                         database.dao().putWord(WordRow(word, it.fetchedAt, BackupCodec.encodeWord(it)))
                     }
+                    val isFavorite = database.dao().card(word, "study") != null
+                    coroutineContext.ensureActive()
                     cached = found
-                    val now = System.currentTimeMillis()
-                    val id = java.util.UUID.randomUUID().toString()
-                    val event = HistoryEvent(id, word, now, context = detail.take(300), title = "Lexi Android")
-                    database.dao().putHistory(HistoryRow(id, word, now, BackupCodec.encodeHistory(event)))
-                    if (previous != null) "已从离线缓存打开" else "已查询并保存到本地"
+                    favorite = isFavorite
+                    if (recordHistory) {
+                        val now = System.currentTimeMillis()
+                        val id = java.util.UUID.randomUUID().toString()
+                        val event = HistoryEvent(id, word, now, context = detail.take(300), title = "Lexi Android")
+                        database.dao().putHistory(HistoryRow(id, word, now, BackupCodec.encodeHistory(event)))
+                    }
+                    ""
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -471,12 +564,29 @@ private fun SearchPage(
         } catch (failure: Exception) {
             result = failure.message ?: "查询失败"
         } finally {
-            busy = false
-            onQueryConsumed()
+            if (coroutineContext[Job]?.isActive == true) {
+                busy = false
+                onQueryConsumed()
+            }
+        }
+    }
+    fun runRequest(action: suspend () -> Unit) {
+        activeRequest?.cancel()
+        val generation = ++requestGeneration
+        busy = true
+        activeRequest = scope.launch {
+            try {
+                action()
+            } finally {
+                if (generation == requestGeneration) busy = false
+            }
         }
     }
     LaunchedEffect(requestId) {
         if (requestId > 0) {
+            requestGeneration++
+            activeRequest?.cancel()
+            busy = false
             query = startQuery
             result = ""
             cached = null
@@ -485,25 +595,45 @@ private fun SearchPage(
             detail = ""
         }
         if (requestId > 0 && startQuery.isNotBlank() && !reviewBeforeLookup) {
-            performLookup(startQuery)
+            runRequest { performLookup(startQuery, recordHistory = !fromLibrary) }
         }
     }
-    Text("查词", style = MaterialTheme.typography.headlineMedium)
     if (source.isNotBlank()) Text(source, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
     if (source == "来自快捷设置" && startQuery.isBlank()) Text("剪贴板没有可查询的文字。", modifier = Modifier.padding(top = 8.dp))
     if (reviewBeforeLookup && startQuery.isNotBlank()) Text("已读取文本，请检查或编辑后查询。", modifier = Modifier.padding(top = 8.dp))
-    OutlinedTextField(query, { query = it; result = "" }, label = { Text("英文单词或短语") }, modifier = Modifier.fillMaxWidth().padding(top = 16.dp))
-    Button(onClick = { scope.launch { performLookup(query) } }, enabled = !busy, modifier = Modifier.padding(top = 12.dp)) {
-        Text(if (busy) "查询中" else "查询")
+    val keyboard = LocalSoftwareKeyboardController.current
+    val search = {
+        keyboard?.hide()
+        val submitted = query
+        runRequest { performLookup(submitted) }
+        Unit
+    }
+    OutlinedTextField(query, { query = it; result = "" }, label = { Text("英文单词、短语或句子") },
+        maxLines = 4, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { if (!busy && query.isNotBlank()) search() }),
+        modifier = Modifier.fillMaxWidth())
+    LexiButton(onClick = search, enabled = !busy && query.isNotBlank(), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+        Text(if (busy) "处理中…" else "查询")
     }
     if (result.isNotBlank()) Text(result, modifier = Modifier.padding(top = 12.dp))
     cached?.let { entry ->
-        Button(onClick = {
-            scope.launch {
-                busy = true
+        LexiCard(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+        Column(Modifier.padding(16.dp)) {
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(entry.word, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Serif)
+            if (entry.phonetic.isNotBlank()) Text(entry.phonetic, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        IconButton(onClick = { pronunciationPlayer.play(entry.word, entry.audio) }) {
+            Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
+        }
+        IconButton(onClick = {
+            runRequest {
                 try {
                     val refreshed = BackupMerger.mergeWord(entry, lookupService.lookup(entry.word))
+                    coroutineContext.ensureActive()
                     database.dao().putWord(WordRow(refreshed.word, refreshed.fetchedAt, BackupCodec.encodeWord(refreshed)))
+                    coroutineContext.ensureActive()
                     cached = refreshed
                     result = "词条已刷新"
                 } catch (cancelled: CancellationException) {
@@ -511,37 +641,41 @@ private fun SearchPage(
                 } catch (failure: Exception) {
                     result = failure.message ?: "刷新失败，保留原缓存"
                 }
-                busy = false
             }
-        }, enabled = !busy, modifier = Modifier.padding(top = 8.dp)) { Text(if (busy) "刷新中" else "刷新词条") }
-        Text(entry.word, style = MaterialTheme.typography.headlineSmall, fontFamily = FontFamily.Serif, modifier = Modifier.padding(top = 20.dp))
-        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text(entry.phonetic, modifier = Modifier.weight(1f))
-            androidx.compose.material3.IconButton(onClick = { pronunciationPlayer.play(entry.word, entry.audio) }) {
-                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
+        }, enabled = !busy) { Icon(Icons.Default.Refresh, contentDescription = "刷新词条") }
+        }
+        LexiButton(onClick = {
+            scope.launch {
+                try {
+                    val now = System.currentTimeMillis()
+                    val card = BackupCodec.newCard(entry.word, now)
+                    database.dao().insertFavorite(CardRow(entry.word, "study", now, now, now, BackupCodec.encodeCard(card)))
+                    if (cached?.word == entry.word) favorite = true
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (cached?.word == entry.word) result = failure.message ?: "收藏失败"
+                }
             }
+        }, enabled = !favorite && !busy, modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            Text(if (favorite) "已加入生词本" else "收藏并加入复习")
+        }
+        }
         }
         if (detail.isNotBlank() && detail != entry.word) Text("原文：$detail", modifier = Modifier.padding(top = 8.dp))
-        entry.meanings.forEach { meaning ->
-            Text(meaning.partOfSpeech, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 14.dp))
-            meaning.definitions.forEach { Text("• ${it.definition}${if (it.example.isNotBlank()) "\n${it.example}" else ""}", modifier = Modifier.padding(top = 6.dp)) }
-        }
-        entry.translation?.takeIf { translationMatches(entry) }?.let { translation ->
-            Text("中文辅助 · ${providerName(entry.translationProvider.orEmpty())}", style = MaterialTheme.typography.labelLarge,
-                modifier = Modifier.padding(top = 16.dp))
-            Text(translation, modifier = Modifier.padding(top = 6.dp))
-        }
+        WordContent(entry)
         val canTranslate = entry.meanings.any { it.definitions.isNotEmpty() }
-        if (canTranslate && !translationMatches(entry)) Button(
+        if (canTranslate && !translationMatches(entry)) LexiButton(
             onClick = {
-                scope.launch {
-                    busy = true
+                runRequest {
                     try {
                         val sourceText = translationSource(entry)
                         val translated = translationService.translate(sourceText)
+                        coroutineContext.ensureActive()
                         val updated = entry.copy(translation = translated.text, translatedAt = System.currentTimeMillis(),
                             translationSource = sourceText, translationProvider = translated.provider)
                         database.dao().putWord(WordRow(updated.word, updated.fetchedAt, BackupCodec.encodeWord(updated)))
+                        coroutineContext.ensureActive()
                         cached = updated
                         result = "中文辅助已保存"
                     } catch (cancelled: CancellationException) {
@@ -549,25 +683,68 @@ private fun SearchPage(
                     } catch (failure: Exception) {
                         result = failure.message ?: "中文辅助获取失败"
                     }
-                    busy = false
                 }
             }, enabled = !busy, modifier = Modifier.padding(top = 12.dp),
         ) { Text(if (busy) "获取中" else "获取中文辅助") }
-        Button(onClick = {
-            scope.launch {
-                val now = System.currentTimeMillis()
-                val card = BackupCodec.newCard(entry.word, now)
-                database.dao().putCards(listOf(CardRow(entry.word, "study", now, now, now, BackupCodec.encodeCard(card))))
-                result = "已加入复习"
-            }
-        }, modifier = Modifier.padding(top = 16.dp)) { Text("加入复习") }
     }
     if (phraseTranslation.isNotBlank()) {
         Text("${providerName(phraseProvider)} · 临时翻译", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 10.dp))
-        Text(phraseTranslation, modifier = Modifier.padding(top = 6.dp))
+        SelectionContainer { Text(phraseTranslation, modifier = Modifier.padding(top = 6.dp)) }
     }
 }
 
+@Composable
+private fun WordContent(entry: WordEntry) {
+    SelectionContainer {
+        Column {
+            entry.youdaoTranslation?.let {
+                WordContentHeading("中文释义 · 有道词典")
+                Text(it)
+            }
+            entry.translation?.takeIf { translationMatches(entry) }?.let {
+                WordContentHeading("中文辅助 · ${providerName(entry.translationProvider.orEmpty())}")
+                Text(it)
+            }
+            WordContentHeading("英文释义")
+            entry.meanings.forEach { meaning ->
+                if (meaning.partOfSpeech.isNotBlank()) Text(meaning.partOfSpeech,
+                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(top = 8.dp))
+                meaning.definitions.forEach { definition ->
+                    Text(definition.definition, modifier = Modifier.padding(top = 6.dp))
+                    if (definition.example.isNotBlank()) Text(definition.example,
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 12.dp, top = 4.dp))
+                }
+            }
+            entry.examples?.takeIf { it.isNotEmpty() }?.let { examples ->
+                WordContentHeading("补充用法例句")
+                examples.forEach { example ->
+                    Text(example.sentence, modifier = Modifier.padding(top = 8.dp))
+                    if (example.translation.isNotBlank()) Text(example.translation, style = MaterialTheme.typography.bodyMedium)
+                    if (example.source.isNotBlank()) Text(example.source, style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+            entry.wordForms?.let { forms ->
+                WordContentHeading("词形")
+                Text("原形 · ${forms["base"]?.jsonPrimitive?.content.orEmpty()}")
+                forms["forms"]?.jsonArray?.forEach { item ->
+                    val form = item.jsonObject
+                    Text("${form["name"]?.jsonPrimitive?.content.orEmpty()} · ${form["value"]?.jsonPrimitive?.content.orEmpty()}")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WordContentHeading(label: String) {
+    Text(label, style = MaterialTheme.typography.titleMedium,
+        color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 16.dp, bottom = 6.dp))
+}
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LibraryPage(database: LexiDatabase, onLookup: (String) -> Unit) {
     val scope = rememberCoroutineScope()
@@ -583,63 +760,95 @@ private fun LibraryPage(database: LexiDatabase, onLookup: (String) -> Unit) {
     var undoHistory by remember { mutableStateOf(emptyList<HistoryRow>()) }
     var undoCards by remember { mutableStateOf(emptyList<CardRow>()) }
     var status by remember { mutableStateOf("") }
-    LaunchedEffect(selected, sort, refresh) {
-        rows = if (selected == "历史") {
-            val groups = database.dao().historyGroups()
-            when (sort) {
-                "最早" -> groups.sortedWith(compareBy({ it.firstAt }, { it.word }))
-                "次数" -> groups.sortedWith(compareByDescending<com.lexi.android.data.HistoryGroupRow> { it.queryCount }.thenBy { it.word })
-                else -> groups.sortedWith(compareByDescending<com.lexi.android.data.HistoryGroupRow> { it.latestAt }.thenBy { it.word })
-            }.map { LibraryItem(it.word, "${it.queryCount} 次查询 · 最近 ${formatTime(it.latestAt)}", it.latestAt) }
-        } else {
-            val cards = database.dao().cards("study").map { row ->
-                val card = BackupCodec.decodeCard(row.payloadJson)
-                val state = card.fsrs?.get("state")?.toString()?.toIntOrNull() ?: 0
-                LibraryItem(row.word, "${when (state) { 0 -> "新词"; 1 -> "学习中"; 2 -> "复习"; else -> "重学" }} · 到期 ${formatTime(row.dueAt)}", row.dueAt)
-            }
-            when (sort) {
-                "最早" -> cards.sortedWith(compareBy({ it.sortAt }, { it.word }))
-                "到期" -> cards.sortedWith(compareBy({ it.sortAt }, { it.word }))
-                else -> cards.sortedWith(compareByDescending<LibraryItem> { it.sortAt }.thenBy { it.word })
+    var menuWord by remember { mutableStateOf<String?>(null) }
+    var editing by remember { mutableStateOf(false) }
+    var loadedSection by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(selected, sort, refresh, search.takeIf { selected == "历史" }) {
+        val section = selected
+        val order = sort
+        val filter = search.trim()
+        rows = withContext(Dispatchers.Default) {
+            if (section == "历史") {
+                database.dao().historyGroups(filter, order).map {
+                    LibraryItem(it.word, "${it.queryCount} 次查询 · 最近 ${formatTime(it.latestAt)}")
+                }
+            } else {
+                val cards = database.dao().cards("study")
+                val ordered = when (order) {
+                    "最早收藏" -> cards.sortedWith(compareBy({ it.addedAt }, { it.word }))
+                    "到期" -> cards.sortedWith(compareBy({ it.dueAt }, { it.word }))
+                    else -> cards.sortedWith(compareByDescending<CardRow> { it.addedAt }.thenBy { it.word })
+                }
+                ordered.map { row ->
+                    val card = BackupCodec.decodeCard(row.payloadJson)
+                    val state = card.fsrs?.get("state")?.toString()?.toIntOrNull() ?: 0
+                    LibraryItem(row.word, "${when (state) { 0 -> "新词"; 1 -> "学习中"; 2 -> "复习"; else -> "重学" }} · 到期 ${formatTime(row.dueAt)}")
+                }
             }
         }
+        loadedSection = section
     }
-    val visibleRows = rows.filter { it.word.contains(search.trim(), ignoreCase = true) }
-    Text("词库", style = MaterialTheme.typography.headlineMedium)
+    val visibleRows = remember(rows, loadedSection, selected, search) {
+        if (loadedSection == selected) rows.filter { it.word.contains(search.trim(), ignoreCase = true) } else emptyList()
+    }
     Row(Modifier.padding(vertical = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         FilterChip(selected = selected == "历史", onClick = { selected = "历史"; sort = "最近" }, label = { Text("历史") })
-        FilterChip(selected = selected == "生词本", onClick = { selected = "生词本"; sort = "最近" }, label = { Text("生词本") })
+        FilterChip(selected = selected == "生词本", onClick = { selected = "生词本"; sort = "最近收藏" }, label = { Text("生词本") })
     }
     OutlinedTextField(search, { search = it }, label = { Text("筛选单词") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 8.dp)) {
-        (if (selected == "历史") listOf("最近", "最早", "次数") else listOf("最近", "最早", "到期")).forEach { item ->
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(vertical = 8.dp)) {
+        (if (selected == "历史") listOf("最近", "最早", "次数") else listOf("最近收藏", "最早收藏", "到期")).forEach { item ->
             FilterChip(selected = sort == item, onClick = { sort = item }, label = { Text(item) })
         }
     }
     if (undoWord != null && ((selected == "历史" && undoHistory.isNotEmpty()) || (selected == "生词本" && undoCards.isNotEmpty()))) {
-        OutlinedButton(onClick = {
+        OutlinedButton(enabled = !editing, onClick = {
             if (undoWord == null) return@OutlinedButton
+            val restoreHistory = selected == "历史"
+            editing = true
             scope.launch {
-                if (selected == "历史") historyRepository.restore(undoHistory) else reviewRepository.restoreFavorite(undoCards)
-                undoWord = null
-                undoHistory = emptyList()
-                undoCards = emptyList()
-                refresh++
-                status = "已撤销"
+                try {
+                    if (restoreHistory) historyRepository.restore(undoHistory) else reviewRepository.restoreFavorite(undoCards)
+                    undoWord = null
+                    undoHistory = emptyList()
+                    undoCards = emptyList()
+                    refresh++
+                    status = "已撤销"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    status = failure.message ?: "撤销失败"
+                } finally {
+                    editing = false
+                }
             }
         }) { Text("撤销") }
     }
     if (status.isNotBlank()) Text(status, modifier = Modifier.padding(bottom = 6.dp))
-    if (visibleRows.isEmpty()) Text(if (selected == "历史") "暂无查询记录" else "暂无收藏单词")
+    if (visibleRows.isEmpty()) Text(when {
+        search.isNotBlank() -> "没有匹配的单词"
+        selected == "历史" -> "暂无查询记录"
+        else -> "暂无收藏单词"
+    })
     LazyColumn { items(visibleRows, key = { it.word }) { row ->
-        Column(Modifier.fillMaxWidth().clickable { onLookup(row.word) }.padding(vertical = 8.dp)) {
-            Text(row.word, style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
-            Text(row.subtitle, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
-            OutlinedButton(onClick = { confirmWord = row.word }, modifier = Modifier.padding(top = 4.dp)) {
-                Text(if (selected == "历史") "删除历史" else "取消收藏")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            Column(Modifier.weight(1f).clickable { onLookup(row.word) }.padding(vertical = 12.dp)) {
+                Text(row.word, style = MaterialTheme.typography.titleMedium, fontFamily = FontFamily.Serif)
+                Text(row.subtitle, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp))
             }
-            HorizontalDivider(Modifier.padding(top = 10.dp))
+            androidx.compose.foundation.layout.Box {
+                IconButton(onClick = { menuWord = row.word }, enabled = !editing) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "${row.word}的更多操作")
+                }
+                androidx.compose.material3.DropdownMenu(expanded = menuWord == row.word, onDismissRequest = { menuWord = null }) {
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text(if (selected == "历史") "删除历史" else "取消收藏") },
+                        onClick = { menuWord = null; confirmWord = row.word },
+                    )
+                }
+            }
         }
+        HorizontalDivider()
     } }
     confirmWord?.let { word ->
         AlertDialog(
@@ -648,17 +857,27 @@ private fun LibraryPage(database: LexiDatabase, onLookup: (String) -> Unit) {
             text = { Text(if (selected == "历史") "将删除“$word”的所有查询记录，词条缓存和复习卡不受影响。" else "将删除“$word”的正向和反向复习进度，词条缓存和查询历史会保留。") },
             confirmButton = { TextButton(onClick = {
                 confirmWord = null
+                val deleteHistory = selected == "历史"
+                editing = true
                 scope.launch {
-                    if (selected == "历史") {
-                        undoHistory = historyRepository.deleteWord(word)
-                        undoCards = emptyList()
-                    } else {
-                        undoCards = reviewRepository.cancelFavorite(word)
-                        undoHistory = emptyList()
+                    try {
+                        if (deleteHistory) {
+                            undoHistory = historyRepository.deleteWord(word)
+                            undoCards = emptyList()
+                        } else {
+                            undoCards = reviewRepository.cancelFavorite(word)
+                            undoHistory = emptyList()
+                        }
+                        undoWord = word
+                        refresh++
+                        status = if (deleteHistory) "已删除查询记录" else "已取消收藏"
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        status = failure.message ?: "删除失败"
+                    } finally {
+                        editing = false
                     }
-                    undoWord = word
-                    refresh++
-                    status = if (selected == "历史") "已删除查询记录" else "已取消收藏"
                 }
             }) { Text(if (selected == "历史") "删除" else "取消收藏") } },
             dismissButton = { TextButton(onClick = { confirmWord = null }) { Text("保留") } },
@@ -666,12 +885,13 @@ private fun LibraryPage(database: LexiDatabase, onLookup: (String) -> Unit) {
     }
 }
 
-private data class LibraryItem(val word: String, val subtitle: String, val sortAt: Long)
+private data class LibraryItem(val word: String, val subtitle: String)
 
 @Composable
 private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
     val repository = remember(database) { ReviewRepository(database) }
     var queue by remember { mutableStateOf(emptyList<CardRow>()) }
+    var nextAvailableAt by remember { mutableStateOf<Long?>(null) }
     var current by remember { mutableStateOf<CardRow?>(null) }
     var word by remember { mutableStateOf<WordEntry?>(null) }
     var revealed by rememberSaveable { mutableStateOf(false) }
@@ -692,22 +912,28 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val focusRequester = remember { FocusRequester() }
     val context = LocalContext.current
     val pronunciationPlayer = remember(context) { PronunciationPlayer(context) }
     DisposableEffect(pronunciationPlayer) { onDispose { pronunciationPlayer.close() } }
 
     suspend fun reload(preferredWord: String? = null) {
-        val plan = ReviewQueuePlanner.plan(database.dao().cards("study"), System.currentTimeMillis(), settings.newPerDay,
-            database.dao().cards("recall"), settings.reverseCards)
+        val plan = loadReviewQueue(database, settings)
         queue = plan.cards
+        nextAvailableAt = plan.nextAvailableAt
         current = plan.cards.firstOrNull { it.word == preferredWord } ?: plan.cards.firstOrNull()
         word = current?.let { row -> database.dao().word(row.word)?.let { BackupCodec.decodeWord(it.payloadJson) } }
     }
 
     LaunchedEffect(database, settings) {
         reload(current?.word)
-        if (current?.kind == "study" && word != null) focusRequester.requestFocus()
+    }
+    LaunchedEffect(queue.isEmpty(), nextAvailableAt, settings) {
+        val due = nextAvailableAt
+        if (queue.isEmpty() && due != null) {
+            delay((due - System.currentTimeMillis()).coerceAtLeast(0))
+            reload()
+            revealed = false
+        }
     }
 
     fun submit(rating: ReviewRating) {
@@ -754,64 +980,85 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
     }
     val row = current
     val entry = word
-    Text("复习", style = MaterialTheme.typography.headlineMedium)
     Text("${queue.size} 张在本轮 · ${settings.newPerDay} 张新词上限", modifier = Modifier.padding(top = 6.dp))
     if (row == null || entry == null) {
         Spacer(Modifier.height(28.dp))
-        Text("当前没有可复习卡片")
+        Text(nextAvailableAt?.let { "下一张可复习时间：${formatTime(it)}" } ?: "当前没有可复习卡片")
     } else {
-        Card(Modifier.fillMaxWidth().padding(top = 18.dp)) {
+        LexiCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
             Column(Modifier.padding(24.dp)) {
         Spacer(Modifier.height(8.dp))
         Text(if (row.kind == "recall") "看中文/释义想英文" else "看英文回忆释义", style = MaterialTheme.typography.labelLarge)
-        val reversePrompt = entry.translation?.takeIf { translationMatches(entry) }
+        val reversePrompt = entry.youdaoTranslation ?: entry.translation?.takeIf { translationMatches(entry) }
             ?: entry.meanings.firstOrNull()?.definitions?.firstOrNull()?.definition.orEmpty()
-        if (row.kind == "recall") Text(maskTarget(reversePrompt, entry.word), style = MaterialTheme.typography.titleLarge,
-            modifier = Modifier.padding(top = 16.dp))
-        else Text(entry.word, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Serif,
-            modifier = Modifier.padding(top = 16.dp).focusRequester(focusRequester).focusable().onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                when {
-                    event.key == Key.Z && (event.isCtrlPressed || event.isMetaPressed) && undo != null -> { undoLast(); true }
-                    event.key == Key.Spacebar && !revealed -> { revealed = true; true }
-                    event.key == Key.Spacebar && revealed -> { submit(ReviewRating.Good); true }
-                    event.key == Key.Enter && !revealed -> { revealed = true; true }
-                    event.key == Key.Enter && revealed -> { submit(ReviewRating.Good); true }
-                    event.key == Key.One -> { submit(ReviewRating.Again); true }
-                    event.key == Key.Two -> { submit(ReviewRating.Hard); true }
-                    event.key == Key.Three -> { submit(ReviewRating.Good); true }
-                    event.key == Key.Four -> { submit(ReviewRating.Easy); true }
-                    else -> false
-                }
-            })
+        if (row.kind == "recall") {
+            Text(maskTarget(reversePrompt, entry.word), style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.padding(top = 16.dp))
+        } else {
+            val focusRequester = remember { FocusRequester() }
+            var focusRequested by remember { mutableStateOf(false) }
+            Text(entry.word, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Serif,
+                modifier = Modifier.padding(top = 16.dp)
+                    .focusRequester(focusRequester)
+                    .onPreviewKeyEvent { event ->
+                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when {
+                            event.key == Key.Z && (event.isCtrlPressed || event.isMetaPressed) && undo != null -> { undoLast(); true }
+                            event.key == Key.Spacebar && !revealed -> { revealed = true; true }
+                            event.key == Key.Spacebar && revealed -> { submit(ReviewRating.Good); true }
+                            event.key == Key.Enter && !revealed -> { revealed = true; true }
+                            event.key == Key.Enter && revealed -> { submit(ReviewRating.Good); true }
+                            event.key == Key.One -> { submit(ReviewRating.Again); true }
+                            event.key == Key.Two -> { submit(ReviewRating.Hard); true }
+                            event.key == Key.Three -> { submit(ReviewRating.Good); true }
+                            event.key == Key.Four -> { submit(ReviewRating.Easy); true }
+                            else -> false
+                        }
+                    }
+                    .focusable()
+                    .onGloballyPositioned { coordinates ->
+                        if (!focusRequested && coordinates.isAttached) {
+                            focusRequested = true
+                            focusRequester.requestFocus()
+                        }
+                    })
+        }
         if (revealed) {
             if (row.kind == "recall") Text(entry.word, style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
             Text(entry.phonetic, modifier = Modifier.padding(top = 8.dp))
-            entry.meanings.forEach { meaning ->
-                Text(meaning.partOfSpeech, style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 14.dp))
-                meaning.definitions.take(4).forEach { Text(it.definition, modifier = Modifier.padding(top = 6.dp)) }
-            }
             androidx.compose.material3.IconButton(onClick = { pronunciationPlayer.play(entry.word, entry.audio) }) {
                 Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
             }
         }
         Spacer(Modifier.height(20.dp))
         if (!revealed) {
-            Button(onClick = { revealed = true }) { Text("显示答案") }
-        } else {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ReviewRating.entries.forEach { rating ->
-                    Button(
-                        onClick = { submit(rating) },
-                        enabled = !busy,
-                        modifier = Modifier.weight(1f).height(56.dp),
-                    ) { Text(rating.label) }
+            TextButton(onClick = { revealed = true }, enabled = !busy) { Text("显示答案") }
+        }
+        val compactGrades = LocalConfiguration.current.screenWidthDp < 360 || LocalDensity.current.fontScale > 1.25f
+        val colors = MaterialTheme.colorScheme
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            ReviewRating.entries.chunked(if (compactGrades) 2 else 4).forEach { ratings ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ratings.forEach { rating ->
+                        OutlinedButton(
+                            onClick = { submit(rating) },
+                            enabled = !busy,
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                containerColor = colors.surface,
+                                contentColor = colors.onSurface,
+                            ),
+                            border = BorderStroke(1.dp, colors.onSurfaceVariant.copy(alpha = if (busy) 0.12f else 0.66f)),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 12.dp),
+                        ) { Text(rating.label) }
+                    }
                 }
             }
         }
         undo?.let {
-            Button(onClick = ::undoLast, modifier = Modifier.padding(top = 12.dp)) { Text("撤销上次评分") }
+            TextButton(onClick = ::undoLast, enabled = !busy) { Text("撤销上次评分") }
         }
+        if (revealed) WordContent(entry)
             }
         }
     }
@@ -819,9 +1066,12 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
 }
 
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SettingsPage(
     settings: ReviewSettings,
+    theme: AppTheme,
+    onThemeChange: (AppTheme) -> Unit,
     onNewPerDayChange: (Int) -> Unit,
     onRetentionChange: (Double) -> Unit,
     onReverseChange: (Boolean) -> Unit,
@@ -857,21 +1107,26 @@ private fun SettingsPage(
             folder = credentials.folder
         }
     }
-    Text("设置", style = MaterialTheme.typography.headlineMedium)
+    Text("外观", style = MaterialTheme.typography.titleMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        AppTheme.entries.forEach { option ->
+            FilterChip(selected = theme == option, onClick = { onThemeChange(option) }, label = { Text(option.label) })
+        }
+    }
     Text("复习", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 20.dp))
     Text("每日新词上限 ${settings.newPerDay}", modifier = Modifier.padding(top = 8.dp))
     var newPerDay by remember(settings.newPerDay) { mutableStateOf(settings.newPerDay.toFloat()) }
     Slider(value = newPerDay, onValueChange = { newPerDay = it }, onValueChangeFinished = { onNewPerDayChange(newPerDay.toInt()) },
         valueRange = 0f..200f, steps = 19)
     Text("目标记得率", modifier = Modifier.padding(top = 8.dp))
-    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.padding(top = 8.dp)) {
         listOf(0.85, 0.88, 0.9, 0.92, 0.95).forEach { value ->
             FilterChip(selected = settings.retention == value, onClick = { onRetentionChange(value) }, label = { Text("${(value * 100).toInt()}%") })
         }
     }
     Row(Modifier.fillMaxWidth().padding(top = 12.dp), horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-        Column {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
             Text("加入反向卡")
             Text("正向卡进入长期复习后加入独立卡片", style = MaterialTheme.typography.bodySmall)
         }
@@ -886,12 +1141,12 @@ private fun SettingsPage(
     OutlinedTextField(password, { password = it }, label = { Text("应用密码") }, singleLine = true,
         visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 12.dp)) {
-        Button(onClick = onImport) { Text("导入 JSON") }
-        Button(onClick = onExport) { Text("导出备份") }
+        LexiButton(onClick = onImport) { Text("导入 JSON") }
+        LexiButton(onClick = onExport) { Text("导出备份") }
     }
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-        Button(onClick = { onSaveCredentials(account, folder, password); password = "" }, enabled = !syncBusy) { Text("保存凭据") }
-        Button(onClick = onSync, enabled = credentials != null && !syncBusy) { Text(if (syncBusy) "同步中" else "立即同步") }
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
+        LexiButton(onClick = { onSaveCredentials(account, folder, password); password = "" }, enabled = !syncBusy) { Text("保存凭据") }
+        LexiButton(onClick = onSync, enabled = credentials != null && !syncBusy) { Text(if (syncBusy) "同步中" else "立即同步") }
         if (credentials != null) OutlinedButton(onClick = { confirmDisconnect = true }, enabled = !syncBusy) { Text("断开") }
     }
     credentials?.let {
@@ -905,7 +1160,7 @@ private fun SettingsPage(
         dismissButton = { TextButton(onClick = { confirmDisconnect = false }) { Text("取消") } },
     )
     preview?.let {
-        Card(Modifier.fillMaxWidth().padding(top = 16.dp)) {
+        LexiCard(Modifier.fillMaxWidth().padding(top = 16.dp)) {
             Column(Modifier.padding(16.dp)) {
                 Text("导入预览", style = MaterialTheme.typography.titleSmall)
                 Text(it, modifier = Modifier.padding(top = 8.dp))
@@ -913,7 +1168,7 @@ private fun SettingsPage(
                     androidx.compose.material3.Checkbox(includeImportedSettings, onIncludeImportedSettingsChange)
                     Text("导入复习设置")
                 }
-                Button(onClick = onConfirmImport, modifier = Modifier.padding(top = 12.dp)) { Text("合并到本机") }
+                LexiButton(onClick = onConfirmImport, modifier = Modifier.padding(top = 12.dp)) { Text("合并到本机") }
             }
         }
     }
@@ -925,7 +1180,7 @@ private fun SettingsPage(
         modifier = Modifier.padding(top = 16.dp))
     Text("只接收系统暴露的文本选区事件，忽略密码输入，不读取窗口内容，不自动查询网络。", modifier = Modifier.padding(top = 6.dp))
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 8.dp)) {
-        Button(onClick = onOpenAccessibility) { Text(if (accessibilityEnabled) "管理无障碍服务" else "打开无障碍设置") }
+        LexiButton(onClick = onOpenAccessibility) { Text(if (accessibilityEnabled) "管理无障碍服务" else "打开无障碍设置") }
         OutlinedButton(onClick = onRequestNotifications, enabled = !notificationsEnabled) {
             Text(if (notificationsEnabled) "通知已允许" else "允许选区通知")
         }
@@ -933,12 +1188,44 @@ private fun SettingsPage(
     OutlinedTextField(excludedApps, { excludedApps = it }, label = { Text("排除的应用包名") },
         supportingText = { Text("每行一个，例如 com.example.reader") }, minLines = 2,
         modifier = Modifier.fillMaxWidth().padding(top = 8.dp))
-    Button(onClick = {
+    LexiButton(onClick = {
         val packages = excludedApps.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         onExcludedPackagesChange(packages)
     }, modifier = Modifier.padding(top = 4.dp)) { Text("保存排除列表") }
     Text("主动查词的单词或短语会发送给词典/翻译服务。学习数据默认保存在本机，坚果云只在手动同步时接收学习数据。",
         modifier = Modifier.padding(top = 16.dp))
+}
+
+@Composable
+private fun LexiCard(modifier: Modifier, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Card(
+        modifier = modifier,
+        colors = CardDefaults.cardColors(containerColor = colors.surfaceContainer, contentColor = colors.onSurface),
+        content = content,
+    )
+}
+
+@Composable
+private fun LexiButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    contentPadding: PaddingValues = ButtonDefaults.ContentPadding,
+    content: @Composable RowScope.() -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Button(
+        onClick = onClick,
+        modifier = modifier,
+        enabled = enabled,
+        colors = ButtonDefaults.buttonColors(
+            containerColor = colors.primaryContainer,
+            contentColor = colors.onPrimaryContainer,
+        ),
+        contentPadding = contentPadding,
+        content = content,
+    )
 }
 
 private fun Section.icon() = when (this) {
@@ -964,6 +1251,7 @@ private fun maskTarget(text: String, word: String): String =
 private fun providerName(provider: String) = when (provider) {
     "google" -> "Google 翻译"
     "mymemory" -> "MyMemory"
+    "youdao" -> "有道词典"
     else -> "词典"
 }
 

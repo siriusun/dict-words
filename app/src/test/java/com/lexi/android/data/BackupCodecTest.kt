@@ -14,6 +14,24 @@ class BackupCodecTest {
         assertEquals("1 个词条 · 0 条历史 · 0 张复习卡", preview.summary)
     }
 
+    @Test fun readingAnOversizedDocumentStopsAtTheFirstByteOverTheLimit() {
+        val limit = 32 * 1024 * 1024
+        var bytesRead = 0
+        val input = object : java.io.InputStream() {
+            override fun read(): Int {
+                bytesRead++
+                return 0
+            }
+
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int {
+                bytesRead += length
+                return length
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) { BackupCodec.readBounded(input) }
+        assertEquals(limit + 1, bytesRead)
+    }
+
     @Test fun rejectsDanglingHistoryAndDuplicateWords() {
         val dangling = valid.replace("\"history\":[]", "\"history\":[{\"id\":\"12345678-1234-1234\",\"word\":\"dog\",\"at\":1760000000000}]")
         assertThrows(IllegalArgumentException::class.java) { BackupCodec.parse(dangling) }

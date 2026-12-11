@@ -3,9 +3,11 @@ package com.lexi.android.core.sync
 import com.lexi.android.data.BackupCodec
 import com.lexi.android.data.BackupRepository
 import com.lexi.android.data.LexiBackup
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class SyncResult(val summary: MergeSummary, val remoteSnapshots: Int, val cleanupPending: Boolean)
@@ -31,10 +33,11 @@ class NutstoreSyncService(
 ) {
     private val mutex = Mutex()
 
-    suspend fun sync(config: SyncCredentials, retention: Double): SyncResult = mutex.withLock {
+    suspend fun sync(config: SyncCredentials, retention: Double): SyncResult = withContext(Dispatchers.IO) {
+        mutex.withLock {
         require(retention in setOf(0.85, 0.88, 0.9, 0.92, 0.95)) { "目标记得率无效" }
         ensureCurrent(config)
-        val local = BackupCodec.parse(SyncSnapshotCodec.encode(backupRepository.export())).backup
+        val local = BackupCodec.parse(SyncSnapshotCodec.encode(backupRepository.readSnapshot())).backup
         val localContent = SyncSnapshotCodec.encode(local)
         val remote = NutstoreWebDav(config)
         val summary = MergeSummary()
@@ -97,7 +100,8 @@ class NutstoreSyncService(
                 }
             }
         }
-        SyncResult(summary, files.size, cleanupPending)
+            SyncResult(summary, files.size, cleanupPending)
+        }
     }
 
     private suspend fun isCurrent(expected: SyncCredentials): Boolean {

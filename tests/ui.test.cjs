@@ -638,6 +638,50 @@ test('JSON export refuses a collection beyond the restore record limit without d
   assert.equal(app.downloads.size, 0);
 });
 
+test('JSON import refuses a union above the history cap without changing storage', async () => {
+  const { storage, prefix, context, shadow, click } = setup();
+  await click(findButton(shadow, '设置'));
+  const entry = storage.get(prefix + 'word:alpha');
+  const at = context.Date.now();
+  const makeEvents = side => Array.from({ length: 15000 }, (_, index) => ({
+    id: side + '-' + String(index).padStart(8, '0'), word: 'alpha', at
+  }));
+  for (const event of makeEvents('local')) storage.set(prefix + 'event:' + event.id, event);
+  const before = storage.size;
+  const upload = shadow.querySelectorAll('input').find(node => node.type === 'file');
+  upload.files = [new Blob([JSON.stringify({
+    schemaVersion: 3, words: [entry], history: makeEvents('remote'), book: [], recall: []
+  })])];
+  context.confirm = () => { throw new Error('An invalid union must not reach confirmation'); };
+  upload.listeners.change.listener();
+  await new Promise(setImmediate);
+  assert.match(shadow.querySelector('.toast').textContent, /备份超过记录上限/);
+  assert.equal(storage.size, before);
+});
+
+test('JSON import writes only changed records and publishes a revision after a partial write', async () => {
+  const { storage, prefix, context, shadow, click } = setup();
+  await click(findButton(shadow, '设置'));
+  const base = storage.get(prefix + 'word:alpha');
+  const words = [base, { ...base, word: 'gamma' }, { ...base, word: 'delta' }];
+  const applied = [];
+  const write = context.GM_setValue;
+  context.GM_setValue = (key, value) => {
+    if (key === prefix + 'word:delta') throw new Error('Storage temporarily unavailable');
+    applied.push(key);
+    return write(key, value);
+  };
+  context.confirm = () => true;
+  const upload = shadow.querySelectorAll('input').find(node => node.type === 'file');
+  upload.files = [new Blob([JSON.stringify({ schemaVersion: 3, words, history: [], book: [], recall: [] })])];
+  upload.listeners.change.listener();
+  await new Promise(setImmediate);
+  assert.deepEqual(applied, [prefix + 'word:gamma', prefix + 'revision']);
+  assert.ok(storage.has(prefix + 'word:gamma'));
+  assert.ok(!storage.has(prefix + 'word:delta'));
+  assert.match(shadow.querySelector('.toast').textContent, /部分记录可能已导入/);
+});
+
 test('import preview distinguishes replay from incomplete history and cancellation saves nothing', async () => {
   const app = setup('/test/', 'youdao', { settings: { retention: 0.95 } });
   const { storage, prefix, context, shadow, click } = app;
@@ -1669,6 +1713,7 @@ test('phonetic fallback fills plopped IPA when Youdao and the main dictionary ha
     wordForms: { base: 'plop', forms: [] } };
   storage.set(prefix + 'word:plopped', entry);
   storage.set(prefix + 'event:plopped-event', { id: 'plopped-event', word: 'plopped', at: context.Date.now() });
+  storage.set(prefix + 'revision', 'plopped-added');
   const requests = [];
   context.GM_xmlhttpRequest = request => { requests.push(request); return { abort() {} }; };
   const search = shadow.querySelectorAll('input').find(node => node.getAttribute('aria-label') === '筛选已保存单词');
@@ -1689,6 +1734,25 @@ test('phonetic fallback fills plopped IPA when Youdao and the main dictionary ha
   assert.ok(shadow.querySelector('.phonetic').title.includes('推测'));
   await click(shadow.querySelector('.item'));
   assert.equal(requests.length, 2, 'the cached reference IPA avoids repeated requests');
+});
+
+test('history filtering reuses the grouped records until the learning revision changes', () => {
+  const { shadow, context, storage, prefix } = setup();
+  let reads = 0;
+  const list = context.GM_listValues;
+  context.GM_listValues = () => { reads++; return list(); };
+  const search = shadow.querySelector('.library-list').querySelector('input');
+  for (const value of ['a', 'al', 'alpha']) {
+    search.value = value;
+    search.listeners.input.listener();
+  }
+  assert.equal(reads, 0);
+  storage.set(prefix + 'event:new-word-event', { id: 'new-word-event', word: 'matrix', at: context.Date.now() });
+  storage.set(prefix + 'revision', 'matrix-added');
+  search.value = 'matrix';
+  search.listeners.input.listener();
+  assert.equal(reads, 1);
+  assert.equal(shadow.querySelector('.item').querySelector('.term').textContent, 'matrix');
 });
 
 for (const [label, fail] of [
@@ -2929,6 +2993,30 @@ test('offscreen reading marker returns only on request; detached origins are cle
   app.context.document.listeners.scroll.listener();
   assert.equal(marks.children.length, 0);
   assert.equal(back.hidden, true);
+});
+
+test('reading marker coalesces multiple scroll events and cancels the frame when clearing', async () => {
+  const app = setup('/test/', 'youdao', { open: false, settings: { readingMarkerSeconds: 0 } });
+  const { window } = app.context;
+  const scroll = app.context.document.listeners.scroll.listener;
+  const frames = new Map();
+  let id = 0;
+  window.requestAnimationFrame = callback => { frames.set(++id, callback); return id; };
+  window.cancelAnimationFrame = key => frames.delete(key);
+  const { node } = selectWebsite(app, 'alpha');
+  app.advance(220);
+  await new Promise(setImmediate);
+  node.getBoundingClientRect = () => ({ left: 20, right: 100, top: -80, bottom: -60, width: 80, height: 20 });
+  scroll();
+  scroll();
+  assert.equal(frames.size, 1);
+  const callback = frames.get(id);
+  frames.delete(id);
+  callback();
+  assert.equal(app.shadow.querySelector('.reading-return').hidden, false);
+  scroll();
+  await app.click(findButton(app.shadow.querySelector('.popover'), '×'));
+  assert.equal(frames.size, 0);
 });
 
 test('native CSS highlights use a cloned original range and clean up without changing page text', async () => {
