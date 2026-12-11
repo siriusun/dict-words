@@ -53,6 +53,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
@@ -249,7 +250,18 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
             }
         }
         Scaffold(
-            topBar = { TopAppBar(title = { Text("Lexi") }) },
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Lexi", style = MaterialTheme.typography.titleSmall)
+                            Text(Section.valueOf(section).label, style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary)
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.surface),
+                )
+            },
             bottomBar = if (wide) ({}) else ({
                 NavigationBar(containerColor = colors.surface, tonalElevation = 0.dp) {
                     Section.entries.forEach { item ->
@@ -695,7 +707,7 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
 
     LaunchedEffect(database, settings) {
         reload(current?.word)
-        focusRequester.requestFocus()
+        if (current?.kind == "study" && word != null) focusRequester.requestFocus()
     }
 
     fun submit(rating: ReviewRating) {
@@ -748,7 +760,9 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
         Spacer(Modifier.height(28.dp))
         Text("当前没有可复习卡片")
     } else {
-        Spacer(Modifier.height(22.dp))
+        Card(Modifier.fillMaxWidth().padding(top = 18.dp)) {
+            Column(Modifier.padding(24.dp)) {
+        Spacer(Modifier.height(8.dp))
         Text(if (row.kind == "recall") "看中文/释义想英文" else "看英文回忆释义", style = MaterialTheme.typography.labelLarge)
         val reversePrompt = entry.translation?.takeIf { translationMatches(entry) }
             ?: entry.meanings.firstOrNull()?.definitions?.firstOrNull()?.definition.orEmpty()
@@ -797,6 +811,8 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
         }
         undo?.let {
             Button(onClick = ::undoLast, modifier = Modifier.padding(top = 12.dp)) { Text("撤销上次评分") }
+        }
+            }
         }
     }
     if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp))
