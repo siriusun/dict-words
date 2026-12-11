@@ -1,5 +1,7 @@
 package com.lexi.android.data
 
+import androidx.room.Entity
+
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -25,7 +27,12 @@ data class LexiBackup(
     val exportedAt: String? = null,
     val settings: kotlinx.serialization.json.JsonObject? = null,
     val siteRules: List<kotlinx.serialization.json.JsonObject>? = null,
+    val deletions: List<SyncDeletion> = emptyList(),
 )
+
+@Serializable
+@Entity(tableName = "sync_deletions", primaryKeys = ["kind", "target"])
+data class SyncDeletion(val kind: String, val target: String, val at: Long, val deleted: Boolean)
 
 @Serializable
 data class WordEntry(
@@ -110,6 +117,14 @@ object BackupCodec {
             backup.book.size <= 10_000 && backup.recall.size <= 10_000) { "记录数量超过导入上限" }
         require(backup.words.map { it.word }.distinct().size == backup.words.size) { "词条重复" }
         require(backup.history.map { it.id }.distinct().size == backup.history.size) { "历史事件 ID 重复" }
+        require(backup.deletions.map { it.kind to it.target }.toSet().size == backup.deletions.size &&
+            backup.deletions.all {
+                timestamp(it.at) && when (it.kind) {
+                    "history" -> eventIdPattern.matches(it.target)
+                    "favorite" -> validWord(it.target)
+                    else -> false
+                }
+            }) { "同步删除记录无效" }
         require(backup.book.map { it.word }.distinct().size == backup.book.size &&
             backup.recall.map { it.word }.distinct().size == backup.recall.size) { "复习卡重复" }
         val knownWords = backup.words.map { it.word }.toSet()
@@ -191,7 +206,8 @@ object BackupCodec {
         }
         val siteRuleCount = backup.siteRules?.size ?: 0
         val rules = if (siteRuleCount == 0) "" else " · $siteRuleCount 条仅油猴网页规则"
-        return ImportPreview(backup, "${backup.words.size} 个词条 · ${backup.history.size} 条历史 · ${backup.book.size + backup.recall.size} 张复习卡$rules")
+        val deletions = if (backup.deletions.isEmpty()) "" else "\n将合并 ${backup.deletions.size} 条删除或撤销记录，可能移除本机的旧记录。"
+        return ImportPreview(backup, "${backup.words.size} 个词条 · ${backup.history.size} 条历史 · ${backup.book.size + backup.recall.size} 张复习卡$rules$deletions")
     }
 
     fun encode(backup: LexiBackup): String = json.encodeToString(backup)

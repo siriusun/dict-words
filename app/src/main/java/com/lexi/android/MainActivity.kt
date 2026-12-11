@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -34,6 +35,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Book
 import androidx.compose.material.icons.filled.CalendarToday
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.SyncProblem
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Style
@@ -50,6 +55,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -100,6 +106,8 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -131,6 +139,7 @@ import com.lexi.android.core.lookup.LookupInput
 import com.lexi.android.core.review.ReviewRating
 import com.lexi.android.core.review.ReviewQueuePlanner
 import com.lexi.android.core.sync.NutstoreSyncService
+import com.lexi.android.core.sync.SyncSnapshotCodec
 import com.lexi.android.core.sync.BackupMerger
 import com.lexi.android.core.sync.SyncCredentials
 import com.lexi.android.core.sync.SyncCredentialsStore
@@ -221,9 +230,53 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
     var includeImportedSettings by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var syncBusy by remember { mutableStateOf(false) }
+    var syncedContent by remember { mutableStateOf<String?>(null) }
+    var localMatchesSync by remember { mutableStateOf(false) }
+    var syncFailed by remember { mutableStateOf(false) }
+    var syncMessage by remember { mutableStateOf("") }
+    var syncRevision by remember { mutableStateOf(0) }
     var initialQuery by rememberSaveable { mutableStateOf(startQuery) }
     var fromLibrary by rememberSaveable { mutableStateOf(false) }
     val libraryState = rememberSaveableStateHolder()
+    LaunchedEffect(database, syncedContent) {
+        val baseline = syncedContent ?: return@LaunchedEffect
+        database.invalidationTracker.createFlow("word_entries", "lookup_events", "study_cards", "sync_deletions")
+            .collect {
+                localMatchesSync = withContext(Dispatchers.IO) {
+                    SyncSnapshotCodec.encode(repository.readSnapshot()) == baseline
+                }
+            }
+    }
+    fun startSync() {
+        if (syncBusy) return
+        val config = credentials
+        if (config == null) {
+            section = Section.Settings.name
+            return
+        }
+        syncBusy = true
+        syncMessage = ""
+        scope.launch {
+            syncMessage = try {
+                val result = syncService.sync(config, settings.retention)
+                syncRevision++
+                syncFailed = false
+                if (syncedContent != result.syncedContent) localMatchesSync = false
+                syncedContent = result.syncedContent
+                "同步完成：新增词条 ${result.summary.wordsAdded}、历史 ${result.summary.historyAdded}、重放 ${result.summary.progressReplayed}、保留较新 ${result.summary.progressKeptNewer}、日志不完整 ${result.summary.progressIncomplete}、远端快照 ${result.remoteSnapshots}" +
+                    if (result.cleanupPending) "；旧快照未完全清理" else ""
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                val cause = generateSequence<Throwable>(error) { it.cause }.last()
+                syncFailed = true
+                cause.message?.takeIf(String::isNotBlank)
+                    ?: "同步失败（${cause.javaClass.simpleName}）"
+            } finally {
+                syncBusy = false
+            }
+        }
+    }
     BackHandler(fromLibrary && section == Section.Search.name) {
         fromLibrary = false
         section = Section.Library.name
@@ -313,6 +366,20 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
             topBar = {
                 TopAppBar(
                     title = { Text(Section.valueOf(section).label) },
+                    actions = {
+                        IconButton(onClick = ::startSync, enabled = !syncBusy) {
+                            when {
+                                syncBusy -> CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp).semantics { contentDescription = "正在同步数据" },
+                                    strokeWidth = 2.dp,
+                                )
+                                credentials == null -> Icon(Icons.Default.CloudOff, contentDescription = "设置同步")
+                                syncFailed -> Icon(Icons.Default.SyncProblem, contentDescription = "同步失败，点击重试")
+                                syncedContent != null && localMatchesSync -> Icon(Icons.Default.CloudDone, contentDescription = "同步成功，点击再次同步")
+                                else -> Icon(Icons.Default.Sync, contentDescription = "待同步，点击同步数据")
+                            }
+                        }
+                    },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.surface),
                 )
             },
@@ -368,7 +435,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                             })
                         }
                         Section.Review -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                            ReviewPage(database, settings)
+                            ReviewPage(database, settings, syncRevision)
                         }
                         Section.Settings -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             SettingsPage(
@@ -394,37 +461,29 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                         onRequestNotifications = { notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
                         credentials = credentials,
                         syncBusy = syncBusy,
+                        syncMessage = syncMessage,
                         onSaveCredentials = { account, folder, password ->
                             scope.launch {
                                 runCatching { syncCredentialsStore.save(account, folder, password) }
-                                    .onSuccess { message = "坚果云凭据已加密保存" }
+                                    .onSuccess {
+                                        syncedContent = null
+                                        syncFailed = false
+                                        syncMessage = ""
+                                        message = "坚果云凭据已加密保存"
+                                    }
                                     .onFailure { message = it.message ?: "保存失败" }
                             }
                         },
                         onDisconnect = {
                             scope.launch {
                                 syncCredentialsStore.disconnect()
+                                syncedContent = null
+                                syncFailed = false
+                                syncMessage = ""
                                 message = "已断开坚果云凭据，学习数据仍保留在本机"
                             }
                         },
-                        onSync = {
-                            val config = credentials
-                            if (config == null) message = "请先配置坚果云账号和应用密码"
-                            else scope.launch {
-                                syncBusy = true
-                                runCatching { syncService.sync(config, settings.retention) }
-                                    .onSuccess { result ->
-                                        message = "同步完成：新增词条 ${result.summary.wordsAdded}、历史 ${result.summary.historyAdded}、重放 ${result.summary.progressReplayed}、保留较新 ${result.summary.progressKeptNewer}、日志不完整 ${result.summary.progressIncomplete}、远端快照 ${result.remoteSnapshots}" +
-                                            if (result.cleanupPending) "；旧快照未完全清理" else ""
-                                    }
-                                    .onFailure { error ->
-                                        val cause = generateSequence(error) { it.cause }.last()
-                                        message = cause.message?.takeIf(String::isNotBlank)
-                                            ?: "同步失败（${cause.javaClass.simpleName}）"
-                                    }
-                                syncBusy = false
-                            }
-                        },
+                        onSync = ::startSync,
                         message = message,
                         preview = preview?.summary,
                         error = importError,
@@ -624,7 +683,7 @@ private fun SearchPage(
             Text(entry.word, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Serif)
             if (entry.phonetic.isNotBlank()) Text(entry.phonetic, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        IconButton(onClick = { pronunciationPlayer.play(entry.word, entry.audio) }) {
+        IconButton(onClick = { pronunciationPlayer.play(entry.word) }) {
             Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
         }
         IconButton(onClick = {
@@ -647,9 +706,7 @@ private fun SearchPage(
         LexiButton(onClick = {
             scope.launch {
                 try {
-                    val now = System.currentTimeMillis()
-                    val card = BackupCodec.newCard(entry.word, now)
-                    database.dao().insertFavorite(CardRow(entry.word, "study", now, now, now, BackupCodec.encodeCard(card)))
+                    ReviewRepository(database).addFavorite(entry.word)
                     if (cached?.word == entry.word) favorite = true
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -888,7 +945,7 @@ private fun LibraryPage(database: LexiDatabase, onLookup: (String) -> Unit) {
 private data class LibraryItem(val word: String, val subtitle: String)
 
 @Composable
-private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
+private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRevision: Int) {
     val repository = remember(database) { ReviewRepository(database) }
     var queue by remember { mutableStateOf(emptyList<CardRow>()) }
     var nextAvailableAt by remember { mutableStateOf<Long?>(null) }
@@ -924,8 +981,10 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
         word = current?.let { row -> database.dao().word(row.word)?.let { BackupCodec.decodeWord(it.payloadJson) } }
     }
 
-    LaunchedEffect(database, settings) {
-        reload(current?.word)
+    LaunchedEffect(database, settings, syncRevision) {
+        val previous = current
+        reload(previous?.word)
+        if (previous != null && (current?.word != previous.word || current?.kind != previous.kind)) revealed = false
     }
     LaunchedEffect(queue.isEmpty(), nextAvailableAt, settings) {
         val due = nextAvailableAt
@@ -1026,13 +1085,15 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
         if (revealed) {
             if (row.kind == "recall") Text(entry.word, style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
             Text(entry.phonetic, modifier = Modifier.padding(top = 8.dp))
-            androidx.compose.material3.IconButton(onClick = { pronunciationPlayer.play(entry.word, entry.audio) }) {
+            androidx.compose.material3.IconButton(onClick = { pronunciationPlayer.play(entry.word) }) {
                 Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
             }
         }
         Spacer(Modifier.height(20.dp))
         if (!revealed) {
-            TextButton(onClick = { revealed = true }, enabled = !busy) { Text("显示答案") }
+            TextButton(onClick = { revealed = true }, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
+                Text("显示答案")
+            }
         }
         val compactGrades = LocalConfiguration.current.screenWidthDp < 360 || LocalDensity.current.fontScale > 1.25f
         val colors = MaterialTheme.colorScheme
@@ -1056,7 +1117,9 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings) {
             }
         }
         undo?.let {
-            TextButton(onClick = ::undoLast, enabled = !busy) { Text("撤销上次评分") }
+            TextButton(onClick = ::undoLast, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
+                Text("撤销上次评分")
+            }
         }
         if (revealed) WordContent(entry)
             }
@@ -1080,6 +1143,7 @@ private fun SettingsPage(
     onIncludeImportedSettingsChange: (Boolean) -> Unit,
     credentials: SyncCredentials?,
     syncBusy: Boolean,
+    syncMessage: String,
     accessibilityEnabled: Boolean,
     notificationsEnabled: Boolean,
     excludedPackages: Set<String>,
@@ -1152,6 +1216,7 @@ private fun SettingsPage(
     credentials?.let {
         Text("已配置 · 最近同步 ${it.lastSyncAt?.let(::formatTime) ?: "尚未同步"}", modifier = Modifier.padding(top = 8.dp))
     }
+    if (syncMessage.isNotBlank()) Text(syncMessage, modifier = Modifier.padding(top = 8.dp))
     if (confirmDisconnect) AlertDialog(
         onDismissRequest = { confirmDisconnect = false },
         title = { Text("断开坚果云？") },

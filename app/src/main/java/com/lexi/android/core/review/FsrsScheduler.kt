@@ -17,7 +17,7 @@ import java.time.ZoneId
 import java.time.ZonedDateTime
 
 enum class ReviewRating(val grade: Int, val label: String) {
-    Again(1, "忘记"), Hard(2, "困难"), Good(3, "记住"), Easy(4, "简单")
+    Again(1, "忘记"), Hard(2, "困难"), Good(3, "记得"), Easy(4, "简单")
 }
 
 object FsrsScheduler {

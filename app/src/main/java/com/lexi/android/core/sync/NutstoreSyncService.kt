@@ -10,7 +10,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
-data class SyncResult(val summary: MergeSummary, val remoteSnapshots: Int, val cleanupPending: Boolean)
+data class SyncResult(val summary: MergeSummary, val remoteSnapshots: Int, val cleanupPending: Boolean, val syncedContent: String)
 
 object SyncSnapshotCodec {
     fun encode(backup: LexiBackup): String = BackupCodec.encode(
@@ -20,6 +20,7 @@ object SyncSnapshotCodec {
             history = backup.history.sortedWith(compareByDescending<com.lexi.android.data.HistoryEvent> { it.at }.thenBy { it.id }),
             book = backup.book.sortedBy { it.word },
             recall = backup.recall.sortedBy { it.word },
+            deletions = backup.deletions.sortedWith(compareBy({ it.kind }, { it.target })),
             settings = null,
             siteRules = null,
             exportedAt = null,
@@ -100,7 +101,7 @@ class NutstoreSyncService(
                 }
             }
         }
-            SyncResult(summary, files.size, cleanupPending)
+            SyncResult(summary, files.size, cleanupPending, data)
         }
     }
 

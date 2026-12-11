@@ -1,31 +1,20 @@
 [CmdletBinding()]
 param(
     [string]$KeystorePath = (Join-Path $PSScriptRoot 'release-key.p12'),
-    [string]$KeyAlias = 'lexi'
+    [string]$KeyAlias = 'lexi',
+    [switch]$RefreshSigningCredentials
 )
 
 $ErrorActionPreference = 'Stop'
+if (-not [OperatingSystem]::IsWindows()) { throw '正式版打包脚本需要 Windows。' }
 
-function Read-SecretValue([string]$Prompt) {
-    $secureValue = Read-Host $Prompt -AsSecureString
-    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureValue)
-    try {
-        [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-    }
-    finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
-    }
-}
-
-function Get-SecretValue([string]$Name, [string]$Prompt) {
+function Get-SigningSecret([string]$Name, [string]$Prompt, [securestring]$Cached) {
     $value = [Environment]::GetEnvironmentVariable($Name, 'Process')
-    if ([string]::IsNullOrEmpty($value)) {
-        $value = Read-SecretValue $Prompt
-    }
-    if ($value.Length -lt 6) {
-        throw '签名密码至少需要 6 个字符。'
-    }
-    $value
+    $secret = if ($value) { ConvertTo-SecureString -String $value -AsPlainText -Force }
+        elseif ($Cached) { $Cached }
+        else { Read-Host $Prompt -AsSecureString }
+    if ($secret.Length -lt 6) { throw '签名密码至少需要 6 个字符。' }
+    $secret
 }
 
 $environmentNames = @(
@@ -72,10 +61,26 @@ try {
         throw '找不到 keytool.exe。请安装 JDK 并将其 bin 目录加入 PATH。'
     }
 
-    $storePassword = Get-SecretValue 'LEXI_RELEASE_STORE_PASSWORD' '输入 release 签名密码'
-    $env:LEXI_RELEASE_STORE_PASSWORD = $storePassword
-    if (Test-Path -LiteralPath $fullKeystorePath -PathType Leaf) {
-        $keyPassword = Get-SecretValue 'LEXI_RELEASE_KEY_PASSWORD' '输入签名密钥密码'
+    $keystoreExists = Test-Path -LiteralPath $fullKeystorePath -PathType Leaf
+    $cacheDirectory = Join-Path $env:LOCALAPPDATA 'Lexi/release-signing'
+    $identity = $fullKeystorePath.ToUpperInvariant() + '|' + $KeyAlias
+    $cacheId = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($identity)))
+    $cachePath = Join-Path $cacheDirectory "$cacheId.clixml"
+    $useCache = -not ($previousEnvironment['LEXI_RELEASE_STORE_PASSWORD'] -or $previousEnvironment['LEXI_RELEASE_KEY_PASSWORD'])
+    $cached = $null
+    if ($useCache -and $keystoreExists -and -not $RefreshSigningCredentials -and (Test-Path -LiteralPath $cachePath -PathType Leaf)) {
+        try {
+            $cached = Import-Clixml -LiteralPath $cachePath
+        }
+        catch {
+            Write-Warning '无法读取已保存的签名凭据，请重新输入。'
+        }
+    }
+
+    $storePassword = Get-SigningSecret 'LEXI_RELEASE_STORE_PASSWORD' '输入 release 签名密码' $cached.Store
+    $env:LEXI_RELEASE_STORE_PASSWORD = ConvertFrom-SecureString -SecureString $storePassword -AsPlainText
+    if ($keystoreExists) {
+        $keyPassword = Get-SigningSecret 'LEXI_RELEASE_KEY_PASSWORD' '输入签名密钥密码' $cached.Key
     }
     else {
         $keyPassword = $storePassword
@@ -101,11 +106,27 @@ try {
 
     $env:LEXI_RELEASE_STORE_FILE = $fullKeystorePath
     $env:LEXI_RELEASE_KEY_ALIAS = $KeyAlias
-    $env:LEXI_RELEASE_KEY_PASSWORD = $keyPassword
+    $env:LEXI_RELEASE_KEY_PASSWORD = ConvertFrom-SecureString -SecureString $keyPassword -AsPlainText
 
     & (Join-Path $PSScriptRoot 'gradlew.bat') :app:assembleRelease --no-daemon
     if ($LASTEXITCODE -ne 0) {
+        if ($cached) { Write-Warning '如果签名密码已更改，请加 -RefreshSigningCredentials 重新输入。' }
         throw 'Release 构建失败。'
+    }
+
+    if ($useCache -and -not $cached) {
+        $temporaryCache = Join-Path $cacheDirectory "$([guid]::NewGuid()).tmp"
+        try {
+            [IO.Directory]::CreateDirectory($cacheDirectory) | Out-Null
+            @{ Store = $storePassword; Key = $keyPassword } | Export-Clixml -LiteralPath $temporaryCache
+            [IO.File]::Move($temporaryCache, $cachePath, $true)
+        }
+        catch {
+            Write-Warning 'APK 已构建，但无法保存签名凭据，下次打包需要重新输入。'
+        }
+        finally {
+            Remove-Item -LiteralPath $temporaryCache -Force -ErrorAction SilentlyContinue
+        }
     }
 
     Write-Host "Release APK: $(Join-Path $PSScriptRoot 'app\build\outputs\apk\release\app-release.apk')"

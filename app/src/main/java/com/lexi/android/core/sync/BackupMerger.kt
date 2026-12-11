@@ -5,6 +5,7 @@ import com.lexi.android.core.review.ReviewRating
 import com.lexi.android.data.BackupCodec
 import com.lexi.android.data.LexiBackup
 import com.lexi.android.data.StudyCard
+import com.lexi.android.data.SyncDeletion
 import com.lexi.android.data.WordEntry
 
 data class MergeSummary(
@@ -23,6 +24,13 @@ object BackupMerger {
     fun merge(current: LexiBackup, incoming: LexiBackup, retention: Double): MergeResult {
         require(retention in setOf(0.85, 0.88, 0.9, 0.92, 0.95)) { "目标记得率无效" }
         val summary = MergeSummary()
+        val deletions = (current.deletions + incoming.deletions)
+            .sortedWith(compareBy<SyncDeletion> { it.at }.thenBy { it.deleted })
+            .associateBy { it.kind to it.target }
+        fun keepsCard(card: StudyCard): Boolean {
+            val mark = deletions["favorite" to card.word]
+            return mark == null || !mark.deleted || card.addedAt > mark.at
+        }
         val words = current.words.associateByTo(linkedMapOf()) { it.word }
         incoming.words.forEach { item ->
             val old = words[item.word]
@@ -30,8 +38,10 @@ object BackupMerger {
             words[item.word] = mergeWordEntries(old, item)
         }
 
-        val history = current.history.associateByTo(linkedMapOf()) { it.id }
+        val history = current.history.filter { deletions["history" to it.id]?.deleted != true }
+            .associateByTo(linkedMapOf()) { it.id }
         incoming.history.forEach { event ->
+            if (deletions["history" to event.id]?.deleted == true) return@forEach
             val old = history[event.id]
             require(old == null || (old.word == event.word && old.at == event.at)) { "历史 ID 冲突，未导入数据" }
             if (old == null) {
@@ -57,13 +67,21 @@ object BackupMerger {
             return cards.values.toList()
         }
 
+        val currentBook = current.book.filter(::keepsCard)
+        val incomingBook = incoming.book.filter(::keepsCard)
+        val currentFavorites = currentBook.mapTo(hashSetOf()) { it.word }
+        val incomingFavorites = incomingBook.mapTo(hashSetOf()) { it.word }
         return MergeResult(
             LexiBackup(
                 schemaVersion = 3,
                 words = words.values.toList(),
                 history = history.values.sortedWith(compareByDescending<com.lexi.android.data.HistoryEvent> { it.at }.thenBy { it.id }),
-                book = mergeCards(current.book, incoming.book),
-                recall = mergeCards(current.recall, incoming.recall),
+                book = mergeCards(currentBook, incomingBook),
+                recall = mergeCards(
+                    current.recall.filter { it.word in currentFavorites && keepsCard(it) },
+                    incoming.recall.filter { it.word in incomingFavorites && keepsCard(it) },
+                ),
+                deletions = deletions.values.toList(),
             ),
             summary,
         )

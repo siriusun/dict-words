@@ -15,6 +15,28 @@ const study = { word: 'test', addedAt: now, updatedAt: now, dueAt: now, stage: 0
 const event = { word: 'test', id: '12345678-1234-4123-8123-123456789012', at: now };
 const backup = () => structuredClone({ schemaVersion: 1, words: [word], history: [event], book: [study] });
 
+test('sync keeps deletions across stale snapshots and permits undo and new activity', () => {
+  const stale = validateBackup(backup());
+  const deleted = validateBackup({ ...stale, history: [], book: [], deletions: [
+    { kind: 'history', target: event.id, at: now + 1, deleted: true },
+    { kind: 'favorite', target: word.word, at: now + 1, deleted: true }
+  ] });
+  const merged = validateBackup({ schemaVersion: 3, ...mergeBackup(stale, deleted, 0.9) });
+  for (const [left, right] of [[merged, stale], [stale, merged]]) {
+    const synced = mergeBackup(left, right, 0.9);
+    assert.deepEqual(synced.history, []);
+    assert.deepEqual(synced.book, []);
+    assert.equal(synced.words.length, 1);
+  }
+  const newer = { ...stale, history: [{ ...event, id: 'another-event-id', at: now + 2 }],
+    book: [createStudy(word.word, now + 2)] };
+  assert.deepEqual(mergeBackup(merged, newer, 0.9).book, newer.book);
+  assert.deepEqual(mergeBackup(merged, newer, 0.9).history, newer.history);
+  const restored = { ...stale, deletions: deleted.deletions.map(mark => ({ ...mark, at: now + 2, deleted: false })) };
+  assert.equal(mergeBackup(merged, restored, 0.9).history.length, 1);
+  assert.equal(mergeBackup(merged, restored, 0.9).book.length, 1);
+});
+
 test('the shared Android backup preserves context and applies the first-review quota after replay', () => {
   const shared = validateBackup(require('./fixtures/shared-review.json'));
   const first = shared.history[0].at;

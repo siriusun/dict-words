@@ -10,6 +10,7 @@ import com.lexi.android.data.Meaning
 import com.lexi.android.data.Definition
 import com.lexi.android.data.WordEntry
 import com.lexi.android.data.CardRow
+import com.lexi.android.data.SyncDeletion
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
@@ -17,6 +18,39 @@ import org.junit.Test
 class BackupMergerTest {
     private val now = 1_794_441_600_000L
     private val word = WordEntry("vector", now, "", listOf(Meaning("noun", listOf(Definition("A quantity.")))))
+
+    @Test fun deletionSurvivesLegacySnapshotsAndAllowsUndoAndNewActivity() {
+        val history = HistoryEvent("12345678-1234-1234", word.word, now)
+        val favorite = BackupCodec.newCard(word.word, now)
+        val stale = LexiBackup(3, listOf(word), listOf(history), listOf(favorite), listOf(favorite))
+        val marks = listOf(
+            SyncDeletion("history", history.id, now + 1, true),
+            SyncDeletion("favorite", word.word, now + 1, true),
+        )
+        val deleted = stale.copy(history = emptyList(), book = emptyList(), recall = emptyList(), deletions = marks)
+        val merged = BackupMerger.merge(stale, deleted, 0.9).backup
+        val roundtrip = BackupCodec.parse(SyncSnapshotCodec.encode(merged)).backup
+        for ((left, right) in listOf(stale to roundtrip, roundtrip to stale)) {
+            val synced = BackupMerger.merge(left, right, 0.9).backup
+            assertEquals(emptyList<HistoryEvent>(), synced.history)
+            assertEquals(emptyList<com.lexi.android.data.StudyCard>(), synced.book)
+            assertEquals(emptyList<com.lexi.android.data.StudyCard>(), synced.recall)
+            assertEquals(listOf(word), synced.words)
+        }
+        val fresh = stale.copy(
+            history = listOf(history.copy(id = "another-event-id", at = now + 2)),
+            book = listOf(BackupCodec.newCard(word.word, now + 2)),
+            recall = emptyList(),
+        )
+        val readded = BackupMerger.merge(roundtrip, fresh, 0.9).backup
+        assertEquals(fresh.history, readded.history)
+        assertEquals(fresh.book, readded.book)
+        val undo = stale.copy(deletions = marks.map { it.copy(at = now + 2, deleted = false) })
+        val restored = BackupMerger.merge(roundtrip, undo, 0.9).backup
+        assertEquals(stale.history, restored.history)
+        assertEquals(stale.book, restored.book)
+        assertEquals(stale.recall, restored.recall)
+    }
 
     @Test fun replaysCompleteDivergentReviewLogs() {
         val initial = BackupCodec.newCard("vector", now)

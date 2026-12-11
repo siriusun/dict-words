@@ -679,7 +679,7 @@ test('JSON import writes only changed records and publishes a revision after a p
   assert.deepEqual(applied, [prefix + 'word:gamma', prefix + 'revision']);
   assert.ok(storage.has(prefix + 'word:gamma'));
   assert.ok(!storage.has(prefix + 'word:delta'));
-  assert.match(shadow.querySelector('.toast').textContent, /部分记录可能已导入/);
+  assert.match(shadow.querySelector('.toast').textContent, /部分更改可能已应用/);
 });
 
 test('import preview distinguishes replay from incomplete history and cancellation saves nothing', async () => {
@@ -864,6 +864,46 @@ test('Nutstore round-trips phone and desktop data without any ETag or reconfigur
   assert.ok(desktop.requests.every(request => request.method !== 'PUT'), 'no unchanged snapshot is uploaded');
 });
 
+test('Nutstore propagates library deletions to a second device despite the legacy snapshot', async () => {
+  const phone = await setupNutstore(), desktop = await setupNutstore();
+  const { storage, prefix, shadow, click, events } = phone;
+  const card = createStudy('alpha', storage.get(prefix + 'study:alpha').addedAt);
+  const legacy = JSON.stringify({ schemaVersion: 3, words: ['alpha', 'beta'].map(word => storage.get(prefix + 'word:' + word)),
+    history: events, book: [card], recall: [card] });
+  const { files, connect } = nutstoreFixture([['lexi-sync.json', legacy]]);
+  connect(phone, 1);
+  connect(desktop, 2);
+  await desktop.start();
+  await desktop.finish();
+
+  await click(shadow.querySelector('.tab'));
+  await click(shadow.querySelector('.item'));
+  const historyBefore = events.filter(event => storage.has(prefix + 'event:' + event.id));
+  await click(shadow.querySelector('.history-delete'));
+  const removed = historyBefore.find(event => !storage.has(prefix + 'event:' + event.id));
+  assert.ok(removed);
+  await click(findButton(shadow, '生词本'));
+  await click(shadow.querySelector('.list-star'));
+  assert.equal(storage.has(prefix + 'study:alpha'), false);
+
+  await click(findButton(shadow, '设置'));
+  await phone.start();
+  await phone.finish();
+  assert.match(phone.shadow.querySelector('.toast').textContent, /同步完成/);
+  await desktop.start();
+  await desktop.finish();
+  assert.match(desktop.shadow.querySelector('.toast').textContent, /同步完成/);
+  for (const app of [phone, desktop]) {
+    assert.equal(app.storage.has(app.prefix + 'event:' + removed.id), false);
+    assert.equal(app.storage.has(app.prefix + 'study:alpha'), false);
+    assert.equal(app.storage.has(app.prefix + 'recall:alpha'), false);
+    assert.equal(app.storage.has(app.prefix + 'word:alpha'), true);
+  }
+  assert.equal(files.get('lexi-sync.json'), legacy);
+  const snapshot = JSON.parse([...files.entries()].find(([name]) => name !== 'lexi-sync.json')[1]);
+  assert.equal(snapshot.deletions.length, 2);
+});
+
 test('Nutstore first sync is manual, creates a new file, and does not export credentials', async () => {
   const app = await setupNutstore();
   const { requests, start, finish, config, shadow, click, downloads } = app;
@@ -890,7 +930,8 @@ test('Nutstore first sync is manual, creates a new file, and does not export cre
   assert.equal(put.headers['If-Match'], undefined);
   assert.match(put.url, /\/lexi-sync-snapshot-[0-9a-f-]{36}\.json$/);
   const uploaded = JSON.parse(put.data);
-  assert.deepEqual(Object.keys(uploaded), ['schemaVersion', 'words', 'history', 'book', 'recall']);
+  assert.deepEqual(Object.keys(uploaded), ['schemaVersion', 'words', 'history', 'book', 'recall', 'deletions']);
+  assert.deepEqual(uploaded.deletions, []);
   assert.equal(uploaded.history.length, 3);
   assert.equal(files.size, 1);
   assert.equal(config().lastSyncAt, app.context.Date.now());

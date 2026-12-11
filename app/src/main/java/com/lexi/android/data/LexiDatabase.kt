@@ -12,6 +12,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.withTransaction
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.JsonObject
 import com.lexi.android.core.sync.BackupMerger
@@ -41,6 +43,12 @@ interface LexiDao {
     @Query("SELECT * FROM lookup_events") suspend fun allHistory(): List<HistoryRow>
     @Query("SELECT * FROM lookup_events WHERE word = :word ORDER BY at DESC") suspend fun eventsForWord(word: String): List<HistoryRow>
     @Query("DELETE FROM lookup_events WHERE word = :word") suspend fun deleteHistoryForWord(word: String)
+    @Query("DELETE FROM lookup_events WHERE id = :id") suspend fun deleteHistory(id: String)
+    @Query("DELETE FROM study_cards WHERE word = :word AND kind = :kind") suspend fun deleteCard(word: String, kind: String)
+    @Query("SELECT * FROM sync_deletions") suspend fun deletions(): List<SyncDeletion>
+    @Query("SELECT * FROM sync_deletions WHERE kind = :kind AND target = :target")
+    suspend fun deletion(kind: String, target: String): SyncDeletion?
+    @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putDeletions(rows: List<SyncDeletion>)
     @Query("SELECT * FROM lookup_events ORDER BY at DESC LIMIT :limit") suspend fun history(limit: Int = 100): List<HistoryRow>
     @Query("""
         SELECT word, MAX(at) AS latestAt, MIN(at) AS firstAt, COUNT(*) AS queryCount
@@ -63,14 +71,25 @@ interface LexiDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE) suspend fun insertFavorite(row: CardRow)
 }
 
-@Database(entities = [WordRow::class, HistoryRow::class, CardRow::class], version = 1, exportSchema = false)
+@Database(entities = [WordRow::class, HistoryRow::class, CardRow::class, SyncDeletion::class], version = 2, exportSchema = false)
 abstract class LexiDatabase : RoomDatabase() {
     abstract fun dao(): LexiDao
 
     companion object {
         @Volatile private var instance: LexiDatabase? = null
+        private val migration1To2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("""
+                    CREATE TABLE sync_deletions (
+                        kind TEXT NOT NULL, target TEXT NOT NULL, at INTEGER NOT NULL,
+                        deleted INTEGER NOT NULL, PRIMARY KEY(kind, target)
+                    )
+                """.trimIndent())
+            }
+        }
         fun get(context: Context): LexiDatabase = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(context, LexiDatabase::class.java, "lexi.db").build().also { instance = it }
+            instance ?: Room.databaseBuilder(context, LexiDatabase::class.java, "lexi.db")
+                .addMigrations(migration1To2).build().also { instance = it }
         }
     }
 }
@@ -107,9 +126,18 @@ class BackupRepository(private val database: LexiDatabase) {
         history = dao.allHistory().map { BackupCodec.decodeHistory(it.payloadJson) },
         book = dao.cards("study").map { BackupCodec.decodeCard(it.payloadJson) },
         recall = dao.cards("recall").map { BackupCodec.decodeCard(it.payloadJson) },
+        deletions = dao.deletions(),
     )
 
     private suspend fun write(backup: LexiBackup, previous: LexiBackup) {
+        val historyIds = backup.history.mapTo(hashSetOf()) { it.id }
+        val studyWords = backup.book.mapTo(hashSetOf()) { it.word }
+        val recallWords = backup.recall.mapTo(hashSetOf()) { it.word }
+        previous.history.filter { it.id !in historyIds }.forEach { dao.deleteHistory(it.id) }
+        previous.book.filter { it.word !in studyWords }.forEach { dao.deleteCard(it.word, "study") }
+        previous.recall.filter { it.word !in recallWords }.forEach { dao.deleteCard(it.word, "recall") }
+        val priorDeletions = previous.deletions.associateBy { it.kind to it.target }
+        dao.putDeletions(backup.deletions.filter { priorDeletions[it.kind to it.target] != it })
         val words = backup.words.changedFrom(previous.words, WordEntry::word)
         val history = backup.history.changedFrom(previous.history, HistoryEvent::id)
         val study = backup.book.changedFrom(previous.book, StudyCard::word)
@@ -131,6 +159,12 @@ class BackupRepository(private val database: LexiDatabase) {
 class ReviewRepository(private val database: LexiDatabase) {
     private val dao = database.dao()
 
+    suspend fun addFavorite(word: String) = database.withTransaction {
+        val now = dao.nextDeletionTime("favorite", word)
+        val card = BackupCodec.newCard(word, now)
+        dao.insertFavorite(CardRow(word, "study", now, now, now, BackupCodec.encodeCard(card)))
+    }
+
     suspend fun save(old: CardRow, updated: CardRow) = database.withTransaction {
         val current = dao.card(old.word, old.kind)
         if (current == null) {
@@ -149,6 +183,7 @@ class ReviewRepository(private val database: LexiDatabase) {
 
     suspend fun cancelFavorite(word: String): List<CardRow> = database.withTransaction {
         val previous = dao.cardsForWord(word)
+        if (previous.isNotEmpty()) dao.recordDeletions("favorite", listOf(word), true)
         dao.deleteCardsForWord(word)
         previous
     }
@@ -157,6 +192,7 @@ class ReviewRepository(private val database: LexiDatabase) {
         for (word in rows.map { it.word }.distinct()) {
             require(dao.cardsForWord(word).isEmpty()) { "收藏已恢复或更新，无法覆盖现有进度" }
         }
+        dao.recordDeletions("favorite", rows.map { it.word }.distinct(), false)
         dao.putCards(rows)
     }
 }
@@ -166,9 +202,20 @@ class HistoryRepository(private val database: LexiDatabase) {
 
     suspend fun deleteWord(word: String): List<HistoryRow> = database.withTransaction {
         val previous = dao.eventsForWord(word)
+        dao.recordDeletions("history", previous.map { it.id }, true)
         dao.deleteHistoryForWord(word)
         previous
     }
 
-    suspend fun restore(events: List<HistoryRow>) = database.withTransaction { dao.putHistory(events) }
+    suspend fun restore(events: List<HistoryRow>) = database.withTransaction {
+        dao.recordDeletions("history", events.map { it.id }, false)
+        dao.putHistory(events)
+    }
+}
+
+private suspend fun LexiDao.nextDeletionTime(kind: String, target: String): Long =
+    maxOf(System.currentTimeMillis(), (deletion(kind, target)?.at ?: 0L) + 1)
+
+private suspend fun LexiDao.recordDeletions(kind: String, targets: List<String>, deleted: Boolean) {
+    putDeletions(targets.map { SyncDeletion(kind, it, nextDeletionTime(kind, it), deleted) })
 }

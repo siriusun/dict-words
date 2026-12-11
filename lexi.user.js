@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Lexi · 划词词典与复习
 // @namespace    lexi-local
-// @version      0.9.9
+// @version      0.9.10
 // @description  英文划词与句子翻译、触屏选区操作、发音、跨网站历史、生词复习与本地备份。
 // @match        http://*/*
 // @match        https://*/*
@@ -2612,6 +2612,7 @@ SOFTWARE.
   function checkBackupSize(bytes) {
     if (bytes > BACKUP_MIB * 1024 * 1024) throw new Error(`Lexi JSON 备份超过 ${BACKUP_MIB} MiB，无法生成或导入可恢复的完整备份`);
   }
+  const deletionKey = mark => mark.kind + ':' + mark.target;
   function validateBackup(raw) {
     const fail = () => { throw new Error('备份格式无效或版本不兼容，未导入数据'); };
     const object = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -2626,6 +2627,15 @@ SOFTWARE.
       throw new Error('备份超过记录上限：词条、正向和反向进度各最多 10,000 条，查询历史最多 30,000 条');
     }
     const unique = (items, key) => new Set(items.map(item => item[key])).size === items.length;
+    const rawDeletions = raw.deletions === undefined ? [] : raw.deletions;
+    if (!Array.isArray(rawDeletions)) fail();
+    const deletions = rawDeletions.map(mark => {
+      if (!object(mark) || !timestamp(mark.at) || typeof mark.deleted !== 'boolean' ||
+          !(mark.kind === 'history' && typeof mark.target === 'string' && /^[a-zA-Z0-9-]{10,80}$/.test(mark.target) ||
+            mark.kind === 'favorite' && validWord(mark.target))) fail();
+      return { kind: mark.kind, target: mark.target, at: mark.at, deleted: mark.deleted };
+    });
+    if (new Set(deletions.map(deletionKey)).size !== deletions.length) fail();
     if (![...raw.words, ...raw.history, ...raw.book, ...recall].every(object)) fail();
     if (!unique(raw.words, 'word') || !unique(raw.book, 'word') || !unique(recall, 'word') || !unique(raw.history, 'id')) fail();
     const words = raw.words.map(item => {
@@ -2732,9 +2742,20 @@ SOFTWARE.
       if (!bookWords.has(item.word)) fail();
       return progress(item);
     });
-    return { schemaVersion: 3, words, history, book, recall: recallBook, siteRules };
+    return { schemaVersion: 3, words, history, book, recall: recallBook, siteRules, deletions };
   }
   function mergeBackup(current, incoming, retention, summary) {
+    const deletions = new Map();
+    for (const mark of [...(current.deletions || []), ...(incoming.deletions || [])]) {
+      const key = deletionKey(mark);
+      const old = deletions.get(key);
+      if (!old || mark.at > old.at || (mark.at === old.at && mark.deleted)) deletions.set(key, mark);
+    }
+    const keepsHistory = item => !deletions.get('history:' + item.id)?.deleted;
+    const keepsCard = item => {
+      const mark = deletions.get('favorite:' + item.word);
+      return !mark?.deleted || item.addedAt > mark.at;
+    };
     const words = new Map(current.words.map(item => [item.word, splitTranslations(item)]));
     for (const incomingWord of incoming.words) {
       const item = splitTranslations(incomingWord);
@@ -2771,8 +2792,9 @@ SOFTWARE.
         ...(youdao ? { youdaoTranslation: youdao.youdaoTranslation, youdaoTranslatedAt: youdao.youdaoTranslatedAt } : {})
       });
     }
-    const history = new Map(current.history.map(item => [item.id, item]));
+    const history = new Map(current.history.filter(keepsHistory).map(item => [item.id, item]));
     for (const item of incoming.history) {
+      if (!keepsHistory(item)) continue;
       const old = history.get(item.id);
       if (old && (old.word !== item.word || old.at !== item.at)) throw new Error('历史 ID 冲突，未导入数据');
       if (!old) history.set(item.id, item);
@@ -2786,8 +2808,16 @@ SOFTWARE.
       }
       return [...cards.values()];
     };
+    const keptCards = snapshot => {
+      const book = snapshot.book.filter(keepsCard);
+      const favorites = new Set(book.map(item => item.word));
+      const recall = (snapshot.recall || []).filter(item => favorites.has(item.word) && keepsCard(item));
+      return { book, recall };
+    };
+    const local = keptCards(current), remote = keptCards(incoming);
     return { words: [...words.values()], history: [...history.values()],
-      book: mergeCards(current.book, incoming.book), recall: mergeCards(current.recall || [], incoming.recall || []) };
+      book: mergeCards(local.book, remote.book), recall: mergeCards(local.recall, remote.recall),
+      deletions: [...deletions.values()] };
   }
   const logKey = entry => entry.at + ':' + entry.rating;
   function mergeProgress(current, incoming, retention) {
@@ -2843,6 +2873,23 @@ SOFTWARE.
   const remove = key => GM_deleteValue(PREFIX + key);
   const notify = () => put('revision', crypto.randomUUID());
   const all = type => GM_listValues().filter(key => key.startsWith(PREFIX + type + ':')).map(key => GM_getValue(key)).filter(Boolean);
+  const nextDeletionTime = key => Math.max(Date.now(), (get('deletion:' + key)?.at || 0) + 1);
+  function deleteLearningRecords(kind, target, records) {
+    const key = deletionKey({ kind, target });
+    const removed = [];
+    try {
+      for (const storageKey of records) {
+        const record = get(storageKey, null);
+        if (record === null) continue;
+        remove(storageKey);
+        removed.push([storageKey, record]);
+      }
+      put('deletion:' + key, { kind, target, at: nextDeletionTime(key), deleted: true });
+    } catch (error) {
+      for (const [storageKey, record] of removed) put(storageKey, record);
+      throw error;
+    }
+  }
   const ruleKey = rule => 'disabled:' + rule.type + ':' + encodeURIComponent(rule.value);
   const readSiteRules = () => validateSiteRules(all('disabled'));
   const readSiteState = () => {
@@ -2853,7 +2900,7 @@ SOFTWARE.
   const learningSnapshot = () => ({
     schemaVersion: 3,
     words: all('word').map(splitTranslations), history: ordered(all('event'), true), book: all('study').map(migrateStudy),
-    recall: all('recall').map(migrateStudy)
+    recall: all('recall').map(migrateStudy), deletions: all('deletion')
   });
   const snapshot = () => ({
     ...learningSnapshot(), exportedAt: new Date().toISOString(), settings: cleanSettings(get('settings', {})), siteRules: readSiteRules()
@@ -2868,14 +2915,32 @@ SOFTWARE.
   }
   function writeLearningData(data, previous) {
     let changed = false;
+    const removals = [];
+    const previousDeletions = new Map(previous.deletions.map(mark => [deletionKey(mark), mark]));
+    for (const mark of data.deletions) {
+      const key = deletionKey(mark);
+      if (sameStoredValue(previousDeletions.get(key), mark)) continue;
+      put('deletion:' + key, mark);
+      changed = true;
+    }
     for (const [field, type, id] of [['words', 'word', 'word'], ['history', 'event', 'id'],
       ['book', 'study', 'word'], ['recall', 'recall', 'word']]) {
       const before = new Map((previous?.[field] || []).map(item => [item[id], item]));
       for (const item of data[field]) {
-        if (sameStoredValue(before.get(item[id]), item)) continue;
+        const old = before.get(item[id]);
+        before.delete(item[id]);
+        if (sameStoredValue(old, item)) continue;
         put(type + ':' + item[id], item);
         changed = true;
       }
+      if (field !== 'words') {
+        for (const key of before.keys()) removals.push(type + ':' + key);
+      }
+    }
+    // Remove reverse cards before their parent favorites so an interrupted write can be retried.
+    for (const key of removals.reverse()) {
+      remove(key);
+      changed = true;
     }
     return changed;
   }
@@ -2885,10 +2950,11 @@ SOFTWARE.
   const DAV_NS = 'DAV:';
   const DAV_LIST_QUERY = '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>';
   const cloudFolderUrl = config => `https://dav.jianguoyun.com/dav/${encodeURIComponent(config.folder)}/`;
-  function syncContent({ words, history, book, recall }) {
+  function syncContent({ words, history, book, recall, deletions }) {
     const byWord = items => [...items].sort((a, b) => a.word.localeCompare(b.word));
     return JSON.stringify({ schemaVersion: 3, words: byWord(words), history: ordered(history, true),
-      book: byWord(book), recall: byWord(recall) });
+      book: byWord(book), recall: byWord(recall),
+      deletions: [...deletions].sort((a, b) => deletionKey(a).localeCompare(deletionKey(b))) });
   }
   function webdavRequest(config, method, filename, data, headers = {}) {
     const url = cloudFolderUrl(config) + filename;
@@ -3033,7 +3099,7 @@ SOFTWARE.
     try { changed = writeLearningData(merged, local); }
     catch {
       notify();
-      throw new Error('本机写入中断，部分记录可能已合并；原记录未主动删除，可再次同步');
+      throw new Error('本机写入中断，部分更改可能已应用，可再次同步');
     }
     if (changed) notify();
     put('nutstore-sync', { ...config, lastSyncAt: Date.now() });
@@ -4598,10 +4664,9 @@ SOFTWARE.
     const existing = get('study:' + word);
     if (existing) {
       if (!confirm(`将 ${word} 移出生词本？该词的复习进度也会删除，查词历史保留。`)) return false;
-      remove('study:' + word);
-      if (get('recall:' + word)) remove('recall:' + word);
+      deleteLearningRecords('favorite', word, ['recall:' + word, 'study:' + word]);
     } else {
-      put('study:' + word, createStudy(word));
+      put('study:' + word, createStudy(word, nextDeletionTime('favorite:' + word)));
     }
     notify();
     refreshStarButtons();
@@ -5131,7 +5196,7 @@ SOFTWARE.
     }
     function deleteHistoryRecord(record) {
       if (!confirm(`删除 ${record.word} 在 ${date(record.at)} 的这条查询记录？`)) return;
-      remove('event:' + record.id);
+      deleteLearningRecords('history', record.id, ['event:' + record.id]);
       notify();
       redrawDeletedWord(record.word);
     }
@@ -5148,7 +5213,7 @@ SOFTWARE.
         let removed = 0;
         try {
           for (const record of records) {
-            remove('event:' + record.id);
+            deleteLearningRecords('history', record.id, ['event:' + record.id]);
             removed++;
           }
         } finally {
@@ -5638,7 +5703,8 @@ SOFTWARE.
     }
     const { details } = prepare();
     const reverseCount = incoming.recall.length ? `（含 ${incoming.recall.length} 个反向卡进度）` : '';
-    if (!confirm(`合并 ${incoming.words.length} 个词条、${incoming.history.length} 条历史、${incoming.book.length} 个生词进度${reverseCount}？\n\n${details}\n\n重复历史不会增加，设置保持当前值。建议先导出当前备份。`)) return;
+    const deletions = incoming.deletions.length ? `\n将合并 ${incoming.deletions.length} 条删除或撤销记录，可能移除本机的旧记录。` : '';
+    if (!confirm(`合并 ${incoming.words.length} 个词条、${incoming.history.length} 条历史、${incoming.book.length} 个生词进度${reverseCount}？\n\n${details}${deletions}\n\n重复历史不会增加，设置保持当前值。建议先导出当前备份。`)) return;
     if (restoreRules && !confirm(`同时添加备份中的 ${incoming.siteRules.length} 条网页禁用规则？\n本机已有规则保留，添加后可能立即禁用当前网页。`)) return;
     const latest = prepare();
     if (latest.details !== details) throw new Error('确认期间本机复习进度或设置已变化，未导入数据，请重新选择备份');
@@ -5656,7 +5722,7 @@ SOFTWARE.
       if (restoreRules) {
         try { syncSite(); put('scope-revision', crypto.randomUUID()); } catch { /* Retry with the next refresh. */ }
       }
-      throw new Error('写入中断，部分记录可能已导入；原记录未主动删除，可再次导入继续合并');
+      throw new Error('写入中断，部分更改可能已应用，可再次导入继续合并');
     }
   }
   function renderSites() {
