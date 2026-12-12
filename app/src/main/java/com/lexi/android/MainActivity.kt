@@ -833,22 +833,11 @@ private fun WordContent(database: LexiDatabase, entry: WordEntry, onSelection: (
         }
 
         WordContentHeading("中文释义")
-        Text("有道词典", style = MaterialTheme.typography.labelLarge, color = colors.primary)
-        if (youdaoDefinitions != null) {
-            SelectionContainer { Text(youdaoDefinitions) }
-        } else {
-            if (loadingYoudao) Text("正在获取有道释义…", color = colors.onSurfaceVariant)
-            if (youdaoError.isNotBlank()) {
-                Text(youdaoError, color = colors.error)
-                TextButton(onClick = ::loadYoudao) { Text("重试有道释义") }
-            }
-        }
         if (machineTranslation != null || current.meanings.any { it.definitions.isNotEmpty() }) {
             Text(
                 if (machineTranslation == null) "机器翻译"
                 else "机器翻译 · ${providerName(current.translationProvider.orEmpty())}",
                 style = MaterialTheme.typography.labelLarge, color = colors.primary,
-                modifier = Modifier.padding(top = 12.dp),
             )
             if (machineTranslation != null) {
                 SelectionContainer { Text(machineTranslation) }
@@ -858,6 +847,17 @@ private fun WordContent(database: LexiDatabase, entry: WordEntry, onSelection: (
                     Text(chineseError, color = colors.error)
                     TextButton(onClick = ::loadChinese) { Text("重试机器翻译") }
                 }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        Text("有道词典", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+        if (youdaoDefinitions != null) {
+            SelectionContainer { Text(youdaoDefinitions) }
+        } else {
+            if (loadingYoudao) Text("正在获取有道释义…", color = colors.onSurfaceVariant)
+            if (youdaoError.isNotBlank()) {
+                Text(youdaoError, color = colors.error)
+                TextButton(onClick = ::loadYoudao) { Text("重试有道释义") }
             }
         }
 
