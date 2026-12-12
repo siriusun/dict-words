@@ -20,8 +20,8 @@ android {
         applicationId = "com.lexi.android"
         minSdk = 37
         targetSdk = 37
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = providers.environmentVariable("LEXI_RELEASE_VERSION_CODE").orNull?.toInt() ?: 1
+        versionName = providers.environmentVariable("LEXI_RELEASE_VERSION_NAME").getOrElse("0.1.0")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 

@@ -2,7 +2,11 @@
 param(
     [string]$KeystorePath = (Join-Path $PSScriptRoot 'release-key.p12'),
     [string]$KeyAlias = 'lexi',
-    [switch]$RefreshSigningCredentials
+    [switch]$RefreshSigningCredentials,
+    [ValidateNotNullOrWhiteSpace()]
+    [string]$VersionName,
+    [ValidateRange(1, [int]::MaxValue)]
+    [int]$VersionCode
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,7 +26,9 @@ $environmentNames = @(
     'LEXI_RELEASE_STORE_FILE',
     'LEXI_RELEASE_STORE_PASSWORD',
     'LEXI_RELEASE_KEY_ALIAS',
-    'LEXI_RELEASE_KEY_PASSWORD'
+    'LEXI_RELEASE_KEY_PASSWORD',
+    'LEXI_RELEASE_VERSION_NAME',
+    'LEXI_RELEASE_VERSION_CODE'
 )
 $previousEnvironment = @{}
 foreach ($name in $environmentNames) {
@@ -107,8 +113,10 @@ try {
     $env:LEXI_RELEASE_STORE_FILE = $fullKeystorePath
     $env:LEXI_RELEASE_KEY_ALIAS = $KeyAlias
     $env:LEXI_RELEASE_KEY_PASSWORD = ConvertFrom-SecureString -SecureString $keyPassword -AsPlainText
+    $env:LEXI_RELEASE_VERSION_NAME = if ($PSBoundParameters.ContainsKey('VersionName')) { $VersionName } else { $null }
+    $env:LEXI_RELEASE_VERSION_CODE = if ($PSBoundParameters.ContainsKey('VersionCode')) { $VersionCode.ToString() } else { $null }
 
-    & (Join-Path $PSScriptRoot 'gradlew.bat') :app:assembleRelease --no-daemon
+    & (Join-Path $PSScriptRoot 'gradlew.bat') -p $PSScriptRoot :app:assembleRelease --no-daemon
     if ($LASTEXITCODE -ne 0) {
         if ($cached) { Write-Warning '如果签名密码已更改，请加 -RefreshSigningCredentials 重新输入。' }
         throw 'Release 构建失败。'
@@ -134,7 +142,7 @@ try {
 }
 finally {
     foreach ($name in $environmentNames) {
-        [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+        [Environment]::SetEnvironmentVariable($name, ($previousEnvironment[$name] ?? [NullString]::Value), 'Process')
     }
     $storePassword = $null
     $keyPassword = $null

@@ -13,6 +13,16 @@
 如浏览器提示用户脚本权限，请按提示启用。仅支持顶层普通网页，不在 iframe 中运行；浏览器内部页面、扩展商店、PDF 阅读器等受限页面不适用。
 更新后首次使用微软备用翻译时，Tampermonkey 可能提示允许访问 `edge.microsoft.com`。
 
+## Android 打包
+
+App 的「设置」页顶部显示已安装 APK 的版本号和内部版本代码。在仓库目录运行：
+
+```powershell
+.\build-release.ps1 -VersionName '0.2.0' -VersionCode 2
+```
+
+两个参数均可省略，默认分别为 `0.1.0` 和 `1`。传入的值仅用于本次打包，APK 输出到 `app/build/outputs/apk/release/app-release.apk`。发布更新时，使用原签名密钥，并给 `-VersionCode` 填写比上一版更大的整数。
+
 ## 功能与特色
 
 ### 划词即查，中英对照

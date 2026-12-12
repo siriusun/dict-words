@@ -1277,6 +1277,8 @@ private fun SettingsPage(
     onExport: () -> Unit,
     onConfirmImport: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val version = remember(context) { context.packageManager.getPackageInfo(context.packageName, 0) }
     var account by remember { mutableStateOf("") }
     var folder by remember { mutableStateOf("Lexi") }
     var password by remember { mutableStateOf("") }
@@ -1288,6 +1290,8 @@ private fun SettingsPage(
             folder = credentials.folder
         }
     }
+    Text("版本 ${version.versionName} (${version.longVersionCode})", style = MaterialTheme.typography.bodySmall,
+        modifier = Modifier.padding(bottom = 12.dp))
     Text("外观", style = MaterialTheme.typography.titleMedium)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         AppTheme.entries.forEach { option ->
