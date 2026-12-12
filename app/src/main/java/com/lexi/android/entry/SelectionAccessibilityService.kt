@@ -39,29 +39,30 @@ class SelectionAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event?.eventType != AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED || event.isPassword) return
         val packageName = event.packageName?.toString().orEmpty()
-        if (!filtersReady || packageName.isBlank() || packageName in excludedPackages) return
+        if (!filtersReady || packageName.isBlank() || packageName == this.packageName || packageName in excludedPackages) return
         val selected = LookupInput.selectedText(event.text.firstOrNull(), event.fromIndex, event.toIndex)
-            ?.take(5001)?.trim().orEmpty()
+            ?.trim()?.take(LookupInput.MAX_TEXT_LENGTH + 1).orEmpty()
+        val kind = LookupInput.classify(selected) ?: return
         val now = System.currentTimeMillis()
-        if (selected.isBlank() || (selected == lastText && now - lastAt < DEDUPE_WINDOW_MS)) return
-        val query = selected.take(5000)
-        lastText = query
+        if (selected == lastText && now - lastAt < DEDUPE_WINDOW_MS) return
+        lastText = selected
         lastAt = now
-        showSelectionNotification(query)
+        showSelectionNotification(selected, kind)
     }
 
-    private fun showSelectionNotification(selected: String) {
+    private fun showSelectionNotification(selected: String, kind: LookupInput.Kind) {
         val launch = Intent(this, MainActivity::class.java).apply {
             action = Intent.ACTION_SEND
-            putExtra(Intent.EXTRA_TEXT, selected)
+            putExtra(Intent.EXTRA_TEXT, selected.take(LookupInput.MAX_TEXT_LENGTH))
+            putExtra(MainActivity.EXTRA_TEXT_TRUNCATED, selected.length > LookupInput.MAX_TEXT_LENGTH)
             putExtra(MainActivity.EXTRA_SOURCE, "来自无障碍选区")
             addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
         val pending = PendingIntent.getActivity(this, 1, launch, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_tile)
-            .setContentTitle("Lexi 选区查词")
-            .setContentText("检测到文本选区，点击后手动查询")
+            .setContentTitle("Lexi ${kind.action}")
+            .setContentText("点击${kind.action}所选文字")
             .setContentIntent(pending)
             .setAutoCancel(true)
             .addAction(Notification.Action.Builder(null, "打开 Lexi", pending).build())

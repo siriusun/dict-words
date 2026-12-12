@@ -9,8 +9,12 @@ class LookupInputTest {
         assertEquals("mother-in-law", LookupInput.normalize("(Mother-in-law.)"))
         assertEquals(null, LookupInput.normalize("hello world"))
         assertEquals(null, LookupInput.normalize("x".repeat(65)))
-        assertEquals(5, LookupInput.wordCount("The weather is good today."))
-        assertEquals(0, LookupInput.wordCount("你好，世界"))
+        assertEquals(LookupInput.Kind.Word, LookupInput.classify(" “DON’T,” "))
+        assertEquals(LookupInput.Kind.Word, LookupInput.classify("(Mother-in-law.)"))
+        assertEquals(LookupInput.Kind.Phrase, LookupInput.classify("hello world"))
+        assertEquals(LookupInput.Kind.Phrase, LookupInput.classify("The weather\nis good today."))
+        assertEquals(null, LookupInput.classify("你好，世界"))
+        assertEquals(null, LookupInput.classify("123 !!!"))
     }
 
     @Test fun extractsOnlyValidSelectionRanges() {

@@ -83,6 +83,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -161,7 +162,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        acceptIntent(intent)
+        if (savedInstanceState == null) acceptIntent(intent)
         setContent { LexiApp(incomingText, incomingSource, incomingNeedsReview, incomingRequestId) }
     }
 
@@ -182,9 +183,10 @@ class MainActivity : ComponentActivity() {
             }
             else -> ""
         }
-        incomingText = receivedText.take(5000)
-        val truncated = receivedText.length > 5000 || intent?.getBooleanExtra(EXTRA_TEXT_TRUNCATED, false) == true
-        incomingNeedsReview = truncated || (fromClipboard && '\n' in receivedText) ||
+        incomingText = receivedText.take(LookupInput.MAX_TEXT_LENGTH)
+        val truncated = receivedText.length > LookupInput.MAX_TEXT_LENGTH ||
+            intent?.getBooleanExtra(EXTRA_TEXT_TRUNCATED, false) == true
+        incomingNeedsReview = truncated ||
             intent?.getBooleanExtra(EXTRA_REVIEW_BEFORE_LOOKUP, false) == true
         incomingSource = intent?.getStringExtra(EXTRA_SOURCE).orEmpty().ifBlank {
             when {
@@ -230,20 +232,22 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
     var includeImportedSettings by rememberSaveable { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var syncBusy by remember { mutableStateOf(false) }
-    var syncedContent by remember { mutableStateOf<String?>(null) }
+    var syncedSnapshot by remember { mutableStateOf<com.lexi.android.data.LexiBackup?>(null) }
     var localMatchesSync by remember { mutableStateOf(false) }
     var syncFailed by remember { mutableStateOf(false) }
     var syncMessage by remember { mutableStateOf("") }
     var syncRevision by remember { mutableStateOf(0) }
-    var initialQuery by rememberSaveable { mutableStateOf(startQuery) }
+    var initialQuery by remember { mutableStateOf("") }
+    var selectedQuery by remember { mutableStateOf<String?>(null) }
+    val onSelection: (String) -> Unit = { selectedQuery = it }
     var fromLibrary by rememberSaveable { mutableStateOf(false) }
     val libraryState = rememberSaveableStateHolder()
-    LaunchedEffect(database, syncedContent) {
-        val baseline = syncedContent ?: return@LaunchedEffect
+    LaunchedEffect(database, syncedSnapshot, syncRevision) {
+        val baseline = syncedSnapshot ?: return@LaunchedEffect
         database.invalidationTracker.createFlow("word_entries", "lookup_events", "study_cards", "sync_deletions")
             .collect {
                 localMatchesSync = withContext(Dispatchers.IO) {
-                    SyncSnapshotCodec.encode(repository.readSnapshot()) == baseline
+                    SyncSnapshotCodec.normalize(repository.readSnapshot()) == baseline
                 }
             }
     }
@@ -261,8 +265,8 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                 val result = syncService.sync(config, settings.retention)
                 syncRevision++
                 syncFailed = false
-                if (syncedContent != result.syncedContent) localMatchesSync = false
-                syncedContent = result.syncedContent
+                if (syncedSnapshot != result.snapshot) localMatchesSync = false
+                syncedSnapshot = result.snapshot
                 "同步完成：新增词条 ${result.summary.wordsAdded}、历史 ${result.summary.historyAdded}、重放 ${result.summary.progressReplayed}、保留较新 ${result.summary.progressKeptNewer}、日志不完整 ${result.summary.progressIncomplete}、远端快照 ${result.remoteSnapshots}" +
                     if (result.cleanupPending) "；旧快照未完全清理" else ""
             } catch (cancelled: CancellationException) {
@@ -307,6 +311,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
     }
     LaunchedEffect(incomingRequestId) {
         if (startQuery.isNotBlank() || source.isNotBlank()) {
+            selectedQuery = null
             fromLibrary = false
             initialQuery = startQuery
             searchRequestId++
@@ -354,6 +359,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     MaterialTheme(colorScheme = colors) {
+        selectedQuery?.let { SelectionResultDialog(database, it) { selectedQuery = null } }
         SideEffect {
             (context as? Activity)?.window?.let { window ->
                 WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -375,7 +381,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                                 )
                                 credentials == null -> Icon(Icons.Default.CloudOff, contentDescription = "设置同步")
                                 syncFailed -> Icon(Icons.Default.SyncProblem, contentDescription = "同步失败，点击重试")
-                                syncedContent != null && localMatchesSync -> Icon(Icons.Default.CloudDone, contentDescription = "同步成功，点击再次同步")
+                                syncedSnapshot != null && localMatchesSync -> Icon(Icons.Default.CloudDone, contentDescription = "同步成功，点击再次同步")
                                 else -> Icon(Icons.Default.Sync, contentDescription = "待同步，点击同步数据")
                             }
                         }
@@ -424,7 +430,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                             }) { Text("返回词库") }
                             SearchPage(database, initialQuery, if (fromLibrary) "" else source,
                                 !fromLibrary && reviewBeforeLookup, searchRequestId, fromLibrary,
-                                onQueryConsumed = { initialQuery = "" })
+                                onQueryConsumed = { initialQuery = "" }, onSelection = onSelection)
                         }
                         Section.Library -> libraryState.SaveableStateProvider(Section.Library.name) {
                             LibraryPage(database, onLookup = { word ->
@@ -435,7 +441,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                             })
                         }
                         Section.Review -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                            ReviewPage(database, settings, syncRevision)
+                            ReviewPage(database, settings, syncRevision, onSelection)
                         }
                         Section.Settings -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             SettingsPage(
@@ -466,7 +472,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                             scope.launch {
                                 runCatching { syncCredentialsStore.save(account, folder, password) }
                                     .onSuccess {
-                                        syncedContent = null
+                                        syncedSnapshot = null
                                         syncFailed = false
                                         syncMessage = ""
                                         message = "坚果云凭据已加密保存"
@@ -477,7 +483,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                         onDisconnect = {
                             scope.launch {
                                 syncCredentialsStore.disconnect()
-                                syncedContent = null
+                                syncedSnapshot = null
                                 syncFailed = false
                                 syncMessage = ""
                                 message = "已断开坚果云凭据，学习数据仍保留在本机"
@@ -524,31 +530,6 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
     }
 }
 
-@Composable
-private fun TodayPage(database: LexiDatabase, settings: ReviewSettings, onReview: () -> Unit, onSearch: () -> Unit) {
-    var queue by remember { mutableStateOf(ReviewQueuePlanner.plan(emptyList(), System.currentTimeMillis(), settings.newPerDay)) }
-    LaunchedEffect(database, settings) {
-        queue = loadReviewQueue(database, settings)
-    }
-    LexiCard(Modifier.fillMaxWidth()) {
-    Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-        Column(Modifier.weight(1f)) {
-            Text("到期复习", style = MaterialTheme.typography.labelLarge)
-            Text("${queue.dueReviews + queue.dueLearning} 张", style = MaterialTheme.typography.headlineSmall)
-        }
-        Column(Modifier.weight(1f)) {
-            Text("生词", style = MaterialTheme.typography.labelLarge)
-            Text("${queue.newLeft} 张可学", style = MaterialTheme.typography.headlineSmall)
-        }
-    }
-    if (queue.cards.isNotEmpty()) LexiButton(onClick = onReview, modifier = Modifier.fillMaxWidth()) { Text("开始复习") }
-    else Text("当前没有待学卡片", style = MaterialTheme.typography.bodyMedium)
-    }
-    }
-    OutlinedButton(onClick = onSearch, modifier = Modifier.fillMaxWidth().padding(top = 12.dp)) { Text("查词或翻译") }
-}
-
 private suspend fun loadReviewQueue(database: LexiDatabase, settings: ReviewSettings) = withContext(Dispatchers.Default) {
     ReviewQueuePlanner.plan(database.dao().cards("study"), System.currentTimeMillis(), settings.newPerDay,
         database.dao().cards("recall"), settings.reverseCards)
@@ -563,8 +544,10 @@ private fun SearchPage(
     requestId: Int,
     fromLibrary: Boolean,
     onQueryConsumed: () -> Unit,
+    onSelection: (String) -> Unit,
+    showInput: Boolean = true,
 ) {
-    var query by rememberSaveable { mutableStateOf(startQuery) }
+    var query by remember { mutableStateOf(startQuery) }
     var result by remember { mutableStateOf("") }
     var cached by remember { mutableStateOf<WordEntry?>(null) }
     var phraseTranslation by remember { mutableStateOf("") }
@@ -587,18 +570,21 @@ private fun SearchPage(
         phraseTranslation = ""
         phraseProvider = ""
         try {
-            result = when {
-                detail.isEmpty() -> "请输入要查询的内容"
-                detail.length > 5000 -> "内容最多 5,000 个字符"
-                LookupInput.normalize(detail) == null && LookupInput.wordCount(detail) < 2 -> "请输入英文单词或短语"
-                LookupInput.normalize(detail) == null -> {
+            val kind = LookupInput.classify(detail.takeIf { it.length <= LookupInput.MAX_TEXT_LENGTH }.orEmpty())
+            result = when (kind) {
+                null -> when {
+                    detail.isEmpty() -> "请输入要查询的内容"
+                    detail.length > LookupInput.MAX_TEXT_LENGTH -> "内容最多 5,000 个字符"
+                    else -> "请输入英文单词或短语"
+                }
+                LookupInput.Kind.Phrase -> {
                     val translated = translationService.translate(detail)
                     coroutineContext.ensureActive()
                     phraseTranslation = translated.text
                     phraseProvider = translated.provider
                     ""
                 }
-                else -> {
+                LookupInput.Kind.Word -> {
                     val word = requireNotNull(LookupInput.normalize(detail))
                     val previous = database.dao().word(word)?.let { BackupCodec.decodeWord(it.payloadJson) }
                     val found = previous ?: lookupService.lookup(word).also {
@@ -667,12 +653,16 @@ private fun SearchPage(
         runRequest { performLookup(submitted) }
         Unit
     }
-    OutlinedTextField(query, { query = it; result = "" }, label = { Text("英文单词、短语或句子") },
-        maxLines = 4, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-        keyboardActions = KeyboardActions(onSearch = { if (!busy && query.isNotBlank()) search() }),
-        modifier = Modifier.fillMaxWidth())
-    LexiButton(onClick = search, enabled = !busy && query.isNotBlank(), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
-        Text(if (busy) "处理中…" else "查询")
+    if (showInput) {
+        OutlinedTextField(query, { query = it; result = "" }, label = { Text("英文单词、短语或句子") },
+            maxLines = 4, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { if (!busy && query.isNotBlank()) search() }),
+            modifier = Modifier.fillMaxWidth())
+        LexiButton(onClick = search, enabled = !busy && query.isNotBlank(), modifier = Modifier.fillMaxWidth().padding(top = 8.dp)) {
+            Text(if (busy) "处理中…" else LookupInput.classify(query)?.action ?: "查询")
+        }
+    } else if (busy) {
+        Text("处理中…")
     }
     if (result.isNotBlank()) Text(result, modifier = Modifier.padding(top = 12.dp))
     cached?.let { entry ->
@@ -689,9 +679,8 @@ private fun SearchPage(
         IconButton(onClick = {
             runRequest {
                 try {
-                    val refreshed = BackupMerger.mergeWord(entry, lookupService.lookup(entry.word))
-                    coroutineContext.ensureActive()
-                    database.dao().putWord(WordRow(refreshed.word, refreshed.fetchedAt, BackupCodec.encodeWord(refreshed)))
+                    val fetched = lookupService.lookup(entry.word)
+                    val refreshed = BackupRepository(database).updateWord(entry.word) { BackupMerger.mergeWord(it, fetched) }
                     coroutineContext.ensureActive()
                     cached = refreshed
                     result = "词条已刷新"
@@ -720,74 +709,196 @@ private fun SearchPage(
         }
         }
         if (detail.isNotBlank() && detail != entry.word) Text("原文：$detail", modifier = Modifier.padding(top = 8.dp))
-        WordContent(entry)
-        val canTranslate = entry.meanings.any { it.definitions.isNotEmpty() }
-        if (canTranslate && !translationMatches(entry)) LexiButton(
-            onClick = {
-                runRequest {
-                    try {
-                        val sourceText = translationSource(entry)
-                        val translated = translationService.translate(sourceText)
-                        coroutineContext.ensureActive()
-                        val updated = entry.copy(translation = translated.text, translatedAt = System.currentTimeMillis(),
-                            translationSource = sourceText, translationProvider = translated.provider)
-                        database.dao().putWord(WordRow(updated.word, updated.fetchedAt, BackupCodec.encodeWord(updated)))
-                        coroutineContext.ensureActive()
-                        cached = updated
-                        result = "中文辅助已保存"
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        result = failure.message ?: "中文辅助获取失败"
-                    }
-                }
-            }, enabled = !busy, modifier = Modifier.padding(top = 12.dp),
-        ) { Text(if (busy) "获取中" else "获取中文辅助") }
+        key(entry.word, entry.fetchedAt) { WordContent(database, entry, onSelection) }
     }
     if (phraseTranslation.isNotBlank()) {
+        if (!showInput || detail != query.trim()) SelectionContainer { Text(detail, modifier = Modifier.padding(top = 6.dp)) }
         Text("${providerName(phraseProvider)} · 临时翻译", style = MaterialTheme.typography.labelLarge, modifier = Modifier.padding(top = 10.dp))
         SelectionContainer { Text(phraseTranslation, modifier = Modifier.padding(top = 6.dp)) }
     }
 }
 
 @Composable
-private fun WordContent(entry: WordEntry) {
-    SelectionContainer {
-        Column {
-            entry.youdaoTranslation?.let {
-                WordContentHeading("中文释义 · 有道词典")
-                Text(it)
+private fun SelectionResultDialog(database: LexiDatabase, query: String, onDismiss: () -> Unit) {
+    var nestedQuery by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(LookupInput.classify(query)?.action.orEmpty()) },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                SearchPage(database, query, "", false, 1, false,
+                    onQueryConsumed = {}, onSelection = { nestedQuery = it }, showInput = false)
             }
-            entry.translation?.takeIf { translationMatches(entry) }?.let {
-                WordContentHeading("中文辅助 · ${providerName(entry.translationProvider.orEmpty())}")
-                Text(it)
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("返回") } },
+    )
+    nestedQuery?.let { SelectionResultDialog(database, it) { nestedQuery = null } }
+}
+
+@Composable
+private fun WordContent(database: LexiDatabase, entry: WordEntry, onSelection: (String) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    val body = MaterialTheme.typography.bodyLarge
+    val scope = rememberCoroutineScope()
+    val repository = remember(database) { BackupRepository(database) }
+    val lookupService = remember { LookupService() }
+    val translationService = remember { TranslationService() }
+    var current by remember(entry) { mutableStateOf(entry) }
+    var loadingChinese by remember { mutableStateOf(false) }
+    var loadingYoudao by remember { mutableStateOf(false) }
+    var loadingExamples by remember { mutableStateOf(false) }
+    var chineseError by remember { mutableStateOf("") }
+    var youdaoError by remember { mutableStateOf("") }
+    var examplesError by remember { mutableStateOf("") }
+
+    fun loadChinese() {
+        loadingChinese = true
+        chineseError = ""
+        val source = translationSource(current)
+        scope.launch {
+            try {
+                val translated = translationService.translateDefinitions(source)
+                current = repository.updateWord(entry.word) {
+                    check(translationSource(it) == source) { "英文释义已更新，请重试" }
+                    it.copy(translation = translated.text, translatedAt = System.currentTimeMillis(),
+                        translationSource = source, translationProvider = translated.provider)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                chineseError = failure.message ?: "中文辅助获取失败"
+            } finally {
+                loadingChinese = false
             }
-            WordContentHeading("英文释义")
-            entry.meanings.forEach { meaning ->
-                if (meaning.partOfSpeech.isNotBlank()) Text(meaning.partOfSpeech,
-                    style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(top = 8.dp))
-                meaning.definitions.forEach { definition ->
-                    Text(definition.definition, modifier = Modifier.padding(top = 6.dp))
-                    if (definition.example.isNotBlank()) Text(definition.example,
-                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(start = 12.dp, top = 4.dp))
+        }
+    }
+
+    fun loadYoudao() {
+        loadingYoudao = true
+        youdaoError = ""
+        scope.launch {
+            try {
+                val definitions = lookupService.chineseDefinitions(entry.word)
+                current = repository.updateWord(entry.word) {
+                    it.copy(youdaoTranslation = definitions, youdaoTranslatedAt = System.currentTimeMillis())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                youdaoError = failure.message ?: "有道中文释义获取失败"
+            } finally {
+                loadingYoudao = false
+            }
+        }
+    }
+
+    fun loadExamples() {
+        loadingExamples = true
+        examplesError = ""
+        scope.launch {
+            try {
+                val examples = lookupService.examples(entry.word)
+                current = repository.updateWord(entry.word) {
+                    it.copy(examples = examples.ifEmpty { it.examples.orEmpty() },
+                        examplesFetchedAt = System.currentTimeMillis())
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                examplesError = failure.message ?: "双语例句获取失败"
+            } finally {
+                loadingExamples = false
+            }
+        }
+    }
+
+    val machineTranslation = current.translation?.takeIf { it.isNotBlank() && translationMatches(current) }
+    val youdaoDefinitions = current.youdaoTranslation?.takeIf { it.isNotBlank() }
+    LaunchedEffect(entry.word, entry.fetchedAt) {
+        if (youdaoDefinitions == null) loadYoudao()
+        if (machineTranslation == null && current.meanings.any { it.definitions.isNotEmpty() }) loadChinese()
+        if (current.examples == null) loadExamples()
+    }
+
+    Column {
+        WordContentHeading("英文释义")
+        current.meanings.forEach { meaning ->
+            if (meaning.partOfSpeech.isNotBlank()) Text(meaning.partOfSpeech,
+                style = MaterialTheme.typography.labelLarge, color = colors.primary,
+                modifier = Modifier.padding(top = 8.dp))
+            meaning.definitions.forEach { definition ->
+                LookupSelectionText(definition.definition, body, colors.onSurface,
+                    Modifier.padding(top = 6.dp), onSelection)
+            }
+        }
+
+        WordContentHeading("中文释义")
+        Text("有道词典", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+        if (youdaoDefinitions != null) {
+            SelectionContainer { Text(youdaoDefinitions) }
+        } else {
+            if (loadingYoudao) Text("正在获取有道释义…", color = colors.onSurfaceVariant)
+            if (youdaoError.isNotBlank()) {
+                Text(youdaoError, color = colors.error)
+                TextButton(onClick = ::loadYoudao) { Text("重试有道释义") }
+            }
+        }
+        if (machineTranslation != null || current.meanings.any { it.definitions.isNotEmpty() }) {
+            Text(
+                if (machineTranslation == null) "机器翻译"
+                else "机器翻译 · ${providerName(current.translationProvider.orEmpty())}",
+                style = MaterialTheme.typography.labelLarge, color = colors.primary,
+                modifier = Modifier.padding(top = 12.dp),
+            )
+            if (machineTranslation != null) {
+                SelectionContainer { Text(machineTranslation) }
+            } else {
+                if (loadingChinese) Text("正在翻译英文释义…", color = colors.onSurfaceVariant)
+                if (chineseError.isNotBlank()) {
+                    Text(chineseError, color = colors.error)
+                    TextButton(onClick = ::loadChinese) { Text("重试机器翻译") }
                 }
             }
-            entry.examples?.takeIf { it.isNotEmpty() }?.let { examples ->
-                WordContentHeading("补充用法例句")
-                examples.forEach { example ->
-                    Text(example.sentence, modifier = Modifier.padding(top = 8.dp))
-                    if (example.translation.isNotBlank()) Text(example.translation, style = MaterialTheme.typography.bodyMedium)
-                    if (example.source.isNotBlank()) Text(example.source, style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+
+        WordContentHeading("用法例句")
+        val bilingual = current.examples.orEmpty()
+        val english = current.meanings.flatMap { meaning -> meaning.definitions.map { it.example.trim() } }
+            .filter { it.isNotBlank() }.distinctBy { it.lowercase() }
+        if (bilingual.isNotEmpty()) {
+            Text("有道双语例句", style = MaterialTheme.typography.labelLarge, color = colors.primary)
+            bilingual.forEach { example ->
+                LookupSelectionText(example.sentence, body, colors.onSurface, Modifier.padding(top = 8.dp), onSelection)
+                if (example.translation.isNotBlank()) SelectionContainer {
+                    Text(example.translation, style = MaterialTheme.typography.bodyMedium)
                 }
+                if (example.source.isNotBlank()) Text(example.source, style = MaterialTheme.typography.labelSmall,
+                    color = colors.onSurfaceVariant)
             }
-            entry.wordForms?.let { forms ->
-                WordContentHeading("词形")
-                Text("原形 · ${forms["base"]?.jsonPrimitive?.content.orEmpty()}")
-                forms["forms"]?.jsonArray?.forEach { item ->
-                    val form = item.jsonObject
+        }
+        val additional = english.filter { sentence -> bilingual.none { it.sentence.equals(sentence, ignoreCase = true) } }
+        if (additional.isNotEmpty()) {
+            Text("英文词典例句", style = MaterialTheme.typography.labelLarge, color = colors.primary,
+                modifier = Modifier.padding(top = if (bilingual.isEmpty()) 0.dp else 12.dp))
+            additional.forEach { sentence ->
+                LookupSelectionText(sentence, body, colors.onSurface, Modifier.padding(top = 8.dp), onSelection)
+            }
+        }
+        when {
+            loadingExamples -> Text("正在获取双语例句…", color = colors.onSurfaceVariant)
+            examplesError.isNotBlank() -> {
+                Text(examplesError, color = colors.error)
+                TextButton(onClick = ::loadExamples) { Text("重试双语例句") }
+            }
+            current.examples?.isEmpty() == true -> Text("暂无有道双语例句", color = colors.onSurfaceVariant)
+        }
+
+        current.wordForms?.let { forms ->
+            WordContentHeading("词形")
+            SelectionContainer { Text("原形 · ${forms["base"]?.jsonPrimitive?.content.orEmpty()}") }
+            forms["forms"]?.jsonArray?.forEach { item ->
+                val form = item.jsonObject
+                SelectionContainer {
                     Text("${form["name"]?.jsonPrimitive?.content.orEmpty()} · ${form["value"]?.jsonPrimitive?.content.orEmpty()}")
                 }
             }
@@ -945,7 +1056,7 @@ private fun LibraryPage(database: LexiDatabase, onLookup: (String) -> Unit) {
 private data class LibraryItem(val word: String, val subtitle: String)
 
 @Composable
-private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRevision: Int) {
+private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRevision: Int, onSelection: (String) -> Unit) {
     val repository = remember(database) { ReviewRepository(database) }
     var queue by remember { mutableStateOf(emptyList<CardRow>()) }
     var nextAvailableAt by remember { mutableStateOf<Long?>(null) }
@@ -1048,11 +1159,17 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
             Column(Modifier.padding(24.dp)) {
         Spacer(Modifier.height(8.dp))
         Text(if (row.kind == "recall") "看中文/释义想英文" else "看英文回忆释义", style = MaterialTheme.typography.labelLarge)
-        val reversePrompt = entry.youdaoTranslation ?: entry.translation?.takeIf { translationMatches(entry) }
-            ?: entry.meanings.firstOrNull()?.definitions?.firstOrNull()?.definition.orEmpty()
+        val chinesePrompt = entry.youdaoTranslation ?: entry.translation?.takeIf { translationMatches(entry) }
+        val reversePrompt = chinesePrompt ?: entry.meanings.firstOrNull()?.definitions?.firstOrNull()?.definition.orEmpty()
         if (row.kind == "recall") {
-            Text(maskTarget(reversePrompt, entry.word), style = MaterialTheme.typography.titleLarge,
-                modifier = Modifier.padding(top = 16.dp))
+            val prompt = maskTarget(reversePrompt, entry.word)
+            val modifier = Modifier.padding(top = 16.dp)
+            val style = MaterialTheme.typography.titleLarge
+            if (chinesePrompt == null) {
+                LookupSelectionText(prompt, style, MaterialTheme.colorScheme.onSurface, modifier, onSelection)
+            } else {
+                Text(prompt, style = style, modifier = modifier)
+            }
         } else {
             val focusRequester = remember { FocusRequester() }
             var focusRequested by remember { mutableStateOf(false) }
@@ -1121,7 +1238,7 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
                 Text("撤销上次评分")
             }
         }
-        if (revealed) WordContent(entry)
+        if (revealed) key(row.kind, entry.word, entry.fetchedAt) { WordContent(database, entry, onSelection) }
             }
         }
     }
@@ -1262,7 +1379,7 @@ private fun SettingsPage(
 }
 
 @Composable
-private fun LexiCard(modifier: Modifier, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
+internal fun LexiCard(modifier: Modifier, content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
     val colors = MaterialTheme.colorScheme
     Card(
         modifier = modifier,
@@ -1272,7 +1389,7 @@ private fun LexiCard(modifier: Modifier, content: @Composable androidx.compose.f
 }
 
 @Composable
-private fun LexiButton(
+internal fun LexiButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,

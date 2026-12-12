@@ -59,6 +59,7 @@ interface LexiDao {
     """)
     suspend fun historyGroups(filter: String, sort: String): List<HistoryGroupRow>
     @Query("SELECT * FROM study_cards WHERE kind = :kind ORDER BY addedAt") suspend fun cards(kind: String): List<CardRow>
+    @Query("SELECT * FROM study_cards ORDER BY addedAt") fun observeCards(): kotlinx.coroutines.flow.Flow<List<CardRow>>
     @Query("SELECT * FROM study_cards WHERE word = :word AND kind = :kind") suspend fun card(word: String, kind: String): CardRow?
     @Query("SELECT * FROM study_cards WHERE word = :word") suspend fun cardsForWord(word: String): List<CardRow>
     @Query("DELETE FROM study_cards WHERE word = :word") suspend fun deleteCardsForWord(word: String)
@@ -97,6 +98,14 @@ abstract class LexiDatabase : RoomDatabase() {
 class BackupRepository(private val database: LexiDatabase) {
     private val dao = database.dao()
 
+    suspend fun updateWord(word: String, update: (WordEntry) -> WordEntry): WordEntry = database.withTransaction {
+        val current = dao.word(word)?.let { BackupCodec.decodeWord(it.payloadJson) }
+            ?: error("词条已删除，请重新查询")
+        val updated = update(current)
+        if (updated != current) dao.putWord(WordRow(word, updated.fetchedAt, BackupCodec.encodeWord(updated)))
+        updated
+    }
+
     suspend fun import(backup: LexiBackup, retention: Double): MergeResult = database.withTransaction {
         val current = snapshot()
         val merged = BackupMerger.merge(current, backup, retention)
@@ -105,12 +114,10 @@ class BackupRepository(private val database: LexiDatabase) {
         merged
     }
 
-    suspend fun commitSync(backup: LexiBackup, expectedLocal: String, retention: Double): MergeResult = database.withTransaction {
+    suspend fun commitSync(backup: LexiBackup, expectedLocal: String) = database.withTransaction {
         val current = snapshot()
         require(SyncSnapshotCodec.encode(current) == expectedLocal) { "同步期间本机数据已变化，未写入本机，请重新同步" }
-        val merged = BackupMerger.merge(current, backup, retention)
-        write(merged.backup, current)
-        merged
+        write(backup, current)
     }
 
     suspend fun readSnapshot(): LexiBackup = database.withTransaction { snapshot() }

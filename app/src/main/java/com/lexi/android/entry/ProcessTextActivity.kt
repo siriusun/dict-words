@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import com.lexi.android.MainActivity
+import com.lexi.android.core.lookup.LookupInput
 
 class ProcessTextActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -12,10 +13,9 @@ class ProcessTextActivity : Activity() {
         if (selectedText.isNotBlank()) {
             startActivity(Intent(this, MainActivity::class.java).apply {
                 action = Intent.ACTION_SEND
-                putExtra(Intent.EXTRA_TEXT, selectedText.take(5000))
+                putExtra(Intent.EXTRA_TEXT, selectedText.take(LookupInput.MAX_TEXT_LENGTH))
                 putExtra(MainActivity.EXTRA_SOURCE, "来自其他应用")
-                putExtra(MainActivity.EXTRA_REVIEW_BEFORE_LOOKUP, selectedText.length > 5000)
-                putExtra(MainActivity.EXTRA_TEXT_TRUNCATED, selectedText.length > 5000)
+                putExtra(MainActivity.EXTRA_TEXT_TRUNCATED, selectedText.length > LookupInput.MAX_TEXT_LENGTH)
                 addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             })
         }

@@ -37,6 +37,25 @@ class TranslationService {
         }
     }
 
+    suspend fun translateDefinitions(source: String): TranslationResult = withContext(Dispatchers.IO) {
+        require(source.isNotBlank() && source.length <= 8_000) { "英文释义长度无效" }
+        val sections = if (source.length <= 5000) listOf(source) else source.lines().filter { it.isNotBlank() }
+        val translated = try {
+            TranslationResult(sections.joinTranslated { google(it).text }, "google")
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // MyMemory limits each request to 500 UTF-8 bytes.
+            val chunks = Regex("""(?s).{1,115}(?:\s|$)|.{1,115}""").findAll(source).map { it.value }.toList()
+            TranslationResult(chunks.filter { it.isNotBlank() }.joinTranslated { myMemory(it).text }, "mymemory")
+        }
+        require(translated.text.length <= 16_000) { "中文响应过长" }
+        translated
+    }
+
+    private suspend fun List<String>.joinTranslated(translate: suspend (String) -> String): String =
+        map { translate(it) }.joinToString("\n")
+
     private suspend fun google(text: String): TranslationResult {
         val url = "https://translate.googleapis.com/translate_a/single".toHttpUrl().newBuilder()
             .addQueryParameter("client", "gtx")
@@ -66,6 +85,7 @@ class TranslationService {
         return response.use {
             check(it.isSuccessful) { "MyMemory 翻译服务暂不可用（HTTP ${it.code}）" }
             val root = json.parseToJsonElement(readBody(it)).jsonObject
+            check(root["responseStatus"]?.jsonPrimitive?.contentOrNull == "200") { "MyMemory 翻译服务暂不可用" }
             val translated = root["responseData"]?.jsonObject?.get("translatedText")?.jsonPrimitive?.contentOrNull
                 .orEmpty().trim()
             require(translated.isNotBlank() && translated.length <= 16_000) { "MyMemory 没有返回可显示内容" }

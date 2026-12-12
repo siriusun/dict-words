@@ -19,7 +19,7 @@
         <activity
             android:name=".entry.ProcessTextActivity"
             android:exported="true"
-            android:label="Lexi 查词"
+            android:label="Lexi 查词／翻译"
             android:theme="@android:style/Theme.Material.Light.NoActionBar">
             <intent-filter>
                 <action android:name="android.intent.action.PROCESS_TEXT" />

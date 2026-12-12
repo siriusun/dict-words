@@ -11,13 +11,26 @@ import com.lexi.android.data.Definition
 import com.lexi.android.data.WordEntry
 import com.lexi.android.data.CardRow
 import com.lexi.android.data.SyncDeletion
+import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class BackupMergerTest {
     private val now = 1_794_441_600_000L
     private val word = WordEntry("vector", now, "", listOf(Meaning("noun", listOf(Definition("A quantity.")))))
+
+    @Test fun matchingSyncSnapshotsIgnoreFsrsFieldOrderButDetectReviewChanges() {
+        val card = BackupCodec.newCard(word.word, now)
+        val reordered = card.copy(fsrs = JsonObject(requireNotNull(card.fsrs).entries.reversed().associate { it.toPair() }))
+        val cloud = LexiBackup(3, listOf(word), emptyList(), listOf(card))
+        val local = cloud.copy(book = listOf(reordered))
+        assertNotEquals(SyncSnapshotCodec.encode(cloud), SyncSnapshotCodec.encode(local))
+        assertEquals(SyncSnapshotCodec.normalize(cloud), SyncSnapshotCodec.normalize(local))
+        val reviewed = local.copy(book = listOf(FsrsScheduler.schedule(reordered, ReviewRating.Good, now + 1)))
+        assertNotEquals(SyncSnapshotCodec.normalize(cloud), SyncSnapshotCodec.normalize(reviewed))
+    }
 
     @Test fun deletionSurvivesLegacySnapshotsAndAllowsUndoAndNewActivity() {
         val history = HistoryEvent("12345678-1234-1234", word.word, now)

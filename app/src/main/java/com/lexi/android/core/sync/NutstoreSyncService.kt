@@ -10,21 +10,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
-data class SyncResult(val summary: MergeSummary, val remoteSnapshots: Int, val cleanupPending: Boolean, val syncedContent: String)
+data class SyncResult(val summary: MergeSummary, val remoteSnapshots: Int, val cleanupPending: Boolean, val snapshot: LexiBackup)
 
 object SyncSnapshotCodec {
-    fun encode(backup: LexiBackup): String = BackupCodec.encode(
-        backup.copy(
-            schemaVersion = 3,
-            words = backup.words.sortedBy { it.word },
-            history = backup.history.sortedWith(compareByDescending<com.lexi.android.data.HistoryEvent> { it.at }.thenBy { it.id }),
-            book = backup.book.sortedBy { it.word },
-            recall = backup.recall.sortedBy { it.word },
-            deletions = backup.deletions.sortedWith(compareBy({ it.kind }, { it.target })),
-            settings = null,
-            siteRules = null,
-            exportedAt = null,
-        ),
+    fun encode(backup: LexiBackup): String = BackupCodec.encode(normalize(backup))
+
+    fun normalize(backup: LexiBackup): LexiBackup = backup.copy(
+        schemaVersion = 3,
+        words = backup.words.sortedBy { it.word },
+        history = backup.history.sortedWith(compareByDescending<com.lexi.android.data.HistoryEvent> { it.at }.thenBy { it.id }),
+        book = backup.book.sortedBy { it.word },
+        recall = backup.recall.sortedBy { it.word },
+        deletions = backup.deletions.sortedWith(compareBy({ it.kind }, { it.target })),
+        settings = null,
+        siteRules = null,
+        exportedAt = null,
     )
 }
 
@@ -81,8 +81,7 @@ class NutstoreSyncService(
         if (upload) remote.putSnapshot("lexi-sync-snapshot-${UUID.randomUUID()}.json", data)
 
         ensureCurrent(config)
-        val committed = backupRepository.commitSync(merged, localContent, retention)
-        accumulate(summary, committed.summary)
+        backupRepository.commitSync(merged, localContent)
         val lastSyncAt = System.currentTimeMillis()
         credentialsStore.markSynced(lastSyncAt)
 
@@ -101,7 +100,7 @@ class NutstoreSyncService(
                 }
             }
         }
-            SyncResult(summary, files.size, cleanupPending, data)
+            SyncResult(summary, files.size, cleanupPending, merged)
         }
     }
 
