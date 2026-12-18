@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Lexi · 划词词典与复习
 // @namespace    lexi-local
-// @version      0.9.10
+// @version      0.10.0
 // @description  英文划词与句子翻译、触屏选区操作、发音、跨网站历史、生词复习与本地备份。
 // @match        http://*/*
 // @match        https://*/*
@@ -2609,11 +2609,16 @@ SOFTWARE.
     };
   }
   const BACKUP_MIB = 32;
-  function checkBackupSize(bytes) {
-    if (bytes > BACKUP_MIB * 1024 * 1024) throw new Error(`Lexi JSON 备份超过 ${BACKUP_MIB} MiB，无法生成或导入可恢复的完整备份`);
+  const MIB = 1024 * 1024;
+  const BACKUP_LIMITS = { words: 10000, history: 30000, book: 10000, recall: 10000 };
+  const VOLUME_CHARS = 8 * MIB;
+  const ARCHIVE_FACTOR = 4;
+  function checkBackupSize(bytes, archive = false) {
+    const limit = BACKUP_MIB * (archive ? ARCHIVE_FACTOR : 1);
+    if (bytes > limit * MIB) throw new Error(`Lexi JSON 备份超过 ${limit} MiB，${archive ? '超出分卷容量' : '请使用分卷备份'}`);
   }
   const deletionKey = mark => mark.kind + ':' + mark.target;
-  function validateBackup(raw) {
+  function validateBackup(raw, archive = false) {
     const fail = () => { throw new Error('备份格式无效或版本不兼容，未导入数据'); };
     const object = value => value && typeof value === 'object' && !Array.isArray(value);
     const timestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8640000000000000;
@@ -2623,8 +2628,9 @@ SOFTWARE.
     if (raw.schemaVersion === 3 ? !Array.isArray(raw.recall) : raw.recall !== undefined) fail();
     const recall = raw.recall || [];
     const siteRules = validateSiteRules(raw.siteRules === undefined ? [] : raw.siteRules);
-    if (raw.words.length > 10000 || raw.history.length > 30000 || raw.book.length > 10000 || recall.length > 10000) {
-      throw new Error('备份超过记录上限：词条、正向和反向进度各最多 10,000 条，查询历史最多 30,000 条');
+    if (Object.entries(BACKUP_LIMITS).some(([field, limit]) => raw[field]?.length > limit * (archive ? ARCHIVE_FACTOR : 1))) {
+      throw new Error(archive ? '分卷备份超过记录上限：词条、正向和反向进度各最多 40,000 条，查询历史最多 120,000 条'
+        : '备份超过记录上限：词条、正向和反向进度各最多 10,000 条，查询历史最多 30,000 条，请使用分卷备份');
     }
     const unique = (items, key) => new Set(items.map(item => item[key])).size === items.length;
     const rawDeletions = raw.deletions === undefined ? [] : raw.deletions;
@@ -2871,7 +2877,13 @@ SOFTWARE.
   };
   const put = (key, value) => GM_setValue(PREFIX + key, value);
   const remove = key => GM_deleteValue(PREFIX + key);
-  const notify = () => put('revision', crypto.randomUUID());
+  function notify(historyChanged = false) {
+    const revision = crypto.randomUUID();
+    if (historyChanged) put('history-revision', revision);
+    put('revision', revision);
+    ui?.refreshSyncStatus();
+    return revision;
+  }
   const all = type => GM_listValues().filter(key => key.startsWith(PREFIX + type + ':')).map(key => GM_getValue(key)).filter(Boolean);
   const nextDeletionTime = key => Math.max(Date.now(), (get('deletion:' + key)?.at || 0) + 1);
   function deleteLearningRecords(kind, target, records) {
@@ -2897,13 +2909,26 @@ SOFTWARE.
     const rules = ['page', 'domain'].map(type => get(ruleKey({ type, value: scope[type] }), null)).filter(Boolean);
     return siteState(location.href, validateSiteRules(rules));
   };
-  const learningSnapshot = () => ({
-    schemaVersion: 3,
-    words: all('word').map(splitTranslations), history: ordered(all('event'), true), book: all('study').map(migrateStudy),
-    recall: all('recall').map(migrateStudy), deletions: all('deletion')
-  });
+  function learningSnapshot(includeRules = false) {
+    const groups = { word: [], event: [], study: [], recall: [], deletion: [] };
+    if (includeRules) groups.disabled = [];
+    for (const key of GM_listValues()) {
+      if (!key.startsWith(PREFIX)) continue;
+      const end = key.indexOf(':', PREFIX.length);
+      if (end < 0) continue;
+      const type = key.slice(PREFIX.length, end);
+      if (!Object.hasOwn(groups, type)) continue;
+      const value = GM_getValue(key);
+      if (value) groups[type].push(value);
+    }
+    return {
+      schemaVersion: 3, words: groups.word.map(splitTranslations), history: ordered(groups.event, true),
+      book: groups.study.map(migrateStudy), recall: groups.recall.map(migrateStudy), deletions: groups.deletion,
+      ...(includeRules ? { siteRules: validateSiteRules(groups.disabled) } : {})
+    };
+  }
   const snapshot = () => ({
-    ...learningSnapshot(), exportedAt: new Date().toISOString(), settings: cleanSettings(get('settings', {})), siteRules: readSiteRules()
+    ...learningSnapshot(true), exportedAt: new Date().toISOString(), settings: cleanSettings(get('settings', {}))
   });
   function sameStoredValue(left, right) {
     if (left === right) return true;
@@ -3098,11 +3123,11 @@ SOFTWARE.
     let changed;
     try { changed = writeLearningData(merged, local); }
     catch {
-      notify();
+      notify(true);
       throw new Error('本机写入中断，部分更改可能已应用，可再次同步');
     }
-    if (changed) notify();
-    put('nutstore-sync', { ...config, lastSyncAt: Date.now() });
+    const syncedRevision = changed ? notify(true) : revision;
+    put('nutstore-sync', { ...config, lastSyncAt: Date.now(), syncedRevision });
     let cleanupPending = false;
     if (upload) {
       // Only remove snapshots we read and merged. Unseen uploads and the legacy file are untouched.
@@ -3150,7 +3175,7 @@ SOFTWARE.
     menu('管理网页启用范围', () => openUI('sites'));
     menu('暂停 / 开启自动划词', () => {
       const next = cleanSettings({ ...get('settings', {}), auto: !cleanSettings(get('settings', {})).auto });
-      put('settings', next); notify();
+      put('settings', next);
       ui?.refresh();
       if (!currentSite.disabled) ui.showError({ message: next.auto ? '自动划词已开启' : '自动划词已暂停' });
       else alert((next.auto ? '自动划词已开启' : '自动划词已暂停') + '；当前网页仍受禁用规则限制');
@@ -3209,7 +3234,7 @@ SOFTWARE.
     options: () => cleanSettings(get('settings', {})),
     clock: () => Date.now()
   });
-  let reviewContexts = new Map();
+  let reviewContexts;
   let reviewTimer;
   let returnFocus;
   let internalLookup = null;
@@ -3369,8 +3394,9 @@ SOFTWARE.
     .sync-field{display:block;max-width:420px;margin:12px 0}
     .sync-field input{display:block;min-height:44px;margin-top:4px;border:1px solid var(--line);background:var(--paper)}
     .sync-field input:focus-visible{border-color:var(--accent);background:var(--tint)}
-    .review-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
-    .review-sync{min-height:40px;padding:5px 10px;font-size:12px;color:var(--muted)}
+    .sync-shortcut{min-height:40px;min-width:70px;padding:5px 10px;font-size:12px;color:var(--muted);white-space:nowrap}
+    .sync-shortcut.pending{color:var(--accent);background:var(--tint);border-color:currentColor}
+    .sync-shortcut.danger,.backup-usage.danger{color:var(--error)}
     .lookup-back{min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis}.lookup-bar{margin-bottom:16px;gap:8px}
     .scope-menu{position:relative}.scope-menu summary{list-style:none;cursor:pointer}.scope-menu summary::-webkit-details-marker{display:none}
     .scope-actions{position:absolute;right:0;top:100%;z-index:1;width:190px;padding:8px;display:flex;flex-direction:column;gap:5px;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:0 6px 20px #102a2025}
@@ -3389,7 +3415,7 @@ SOFTWARE.
     .compact .tab{min-height:44px;padding:0 2px;text-align:center;font-size:12px}
     .compact .top{padding:4px 8px;gap:4px}.compact .search input{padding:7px 8px;font-size:16px;line-height:1.5}.compact .search input::placeholder{font-size:13px}
     .compact .button,.compact .icon{min-height:36px}.compact .button{padding:5px 10px;font-size:13px}.compact .icon{min-width:36px}
-    .compact .review-sync{min-height:44px;font-size:12px}
+    .compact .sync-shortcut{min-height:44px;font-size:12px}
     .compact .top .search{padding-right:5px}.compact .top .search-button{padding:0}
     .compact .top .close-studio{width:44px;height:44px}
     .compact .selection-action{display:flex;align-items:center;gap:10px;width:min(340px,calc(var(--visible-width) - 24px));max-width:calc(var(--visible-width) - 24px);min-height:60px;padding:7px;border:1px solid var(--line);border-radius:18px;background:var(--surface);color:var(--ink);box-shadow:0 12px 30px #102a2030,0 2px 6px #102a2015;text-align:left;transform:scale(var(--ui-scale)) translateY(calc(0px - env(safe-area-inset-bottom)));transform-origin:top left}
@@ -3477,7 +3503,6 @@ SOFTWARE.
   const top = el('header', 'top');
   const form = el('form', 'search');
   const input = el('input');
-  input.placeholder = '输入英文单词或句子，按 Enter 查询';
   input.setAttribute('aria-label', '查询英文单词或句子');
   input.autocomplete = 'off';
   input.autocapitalize = 'none';
@@ -3487,7 +3512,8 @@ SOFTWARE.
   searchField.append(input, button('', () => lookup(input.value), 'button search-button', '查询'));
   form.append(searchField);
   form.addEventListener('submit', event => { event.preventDefault(); lookup(input.value).catch(showError); });
-  top.append(form, button('×', closeStudio, 'icon close-studio', '关闭学习中心'));
+  const syncShortcut = button('', startSync, 'button sync-shortcut');
+  top.append(form, syncShortcut, button('×', closeStudio, 'icon close-studio', '关闭学习中心'));
   const view = el('div', 'view');
   view.tabIndex = -1;
   const toast = el('div', 'toast');
@@ -3568,6 +3594,7 @@ SOFTWARE.
     const deviceWidth = width * scale;
     compact = deviceWidth <= 760 || Boolean(touchViewport?.matches && deviceWidth <= 1000 && height * scale <= 500);
     app.classList.toggle('compact', compact);
+    input.placeholder = compact ? '单词或句子' : '输入英文单词或句子，按 Enter 查询';
     if (compact) {
       // On desktop-width pages zoomed out by the mobile browser, size the UI in screen CSS pixels.
       const unit = Math.min(1, scale);
@@ -3812,6 +3839,7 @@ SOFTWARE.
     (librarySheet?.open ? librarySheet.panel : compact ? studio : input).focus({ preventScroll: true });
   }
   function closeStudio() {
+    view.querySelector('.backup-volumes')?.replaceChildren();
     resetInternalLookup();
     librarySheet?.close(false);
     cancelInternalSelection();
@@ -3854,6 +3882,11 @@ SOFTWARE.
   }
   function refresh(force = false) {
     settings = cleanSettings(get('settings', {}));
+    refreshSyncStatus();
+    if (syncForm && (syncForm.edited() || [syncForm.account, syncForm.folder].includes(shadow.activeElement) ||
+        view.querySelector('.backup-volumes')?.children.length)) {
+      return;
+    }
     if (!internalLookup && !overlay.hidden && (force || !studio.contains(shadow.activeElement))) render();
   }
   function checkActivity(epoch) {
@@ -4402,7 +4435,7 @@ SOFTWARE.
       settings = cleanSettings(get('settings', {}));
       if (settings.autoBook && !get('study:' + word)) put('study:' + word, createStudy(word, now));
       if (!target) selectedWord = word;
-      notify();
+      notify(true);
       if (target) {
         internalResult(target, wordDetail(entry, event));
         if (stale) target.append(el('p', 'notice', '使用离线缓存 · 暂未能更新释义'));
@@ -5000,8 +5033,7 @@ SOFTWARE.
     librarySheet?.dispose();
     librarySheet = null;
     refreshLibrary = null;
-    refreshSyncStatus = null;
-    refreshReviewSyncStatus = null;
+    syncForm = null;
     clearTimeout(reviewTimer);
     for (const [key, node] of Object.entries(navButtons)) {
       node.classList.toggle('active', key === screen);
@@ -5011,6 +5043,7 @@ SOFTWARE.
     view.classList.toggle('scope-view', screen === 'sites');
     view.replaceChildren();
     if (screen === 'settings') { renderSettings(); return; }
+    refreshSyncStatus();
     if (screen === 'sites') { renderSites(); return; }
     if (screen === 'review') { renderReview(); return; }
     renderLibrary();
@@ -5197,7 +5230,7 @@ SOFTWARE.
     function deleteHistoryRecord(record) {
       if (!confirm(`删除 ${record.word} 在 ${date(record.at)} 的这条查询记录？`)) return;
       deleteLearningRecords('history', record.id, ['event:' + record.id]);
-      notify();
+      notify(true);
       redrawDeletedWord(record.word);
     }
     function deleteWord(word) {
@@ -5218,7 +5251,7 @@ SOFTWARE.
           }
         } finally {
           if (removed) {
-            notify();
+            notify(true);
             redrawDeletedWord(word);
           }
         }
@@ -5329,17 +5362,19 @@ SOFTWARE.
     return isLeech(item) ? label + ' · 难记词' : label;
   }
   function savedContexts() {
+    const revision = get('history-revision', null);
+    if (reviewContexts?.revision === revision) return reviewContexts.contexts;
     const contexts = new Map();
-    for (const event of ordered(all('event'))) {
-      if (!event.context || contexts.has(event.word)) continue;
+    for (const event of ordered(all('event').filter(event => event.context))) {
+      if (contexts.has(event.word)) continue;
       const parts = contextParts(event.context, event.word);
       if (parts) contexts.set(event.word, parts);
     }
+    reviewContexts = { revision, contexts };
     return contexts;
   }
   function startRound() {
     review.start();
-    reviewContexts = savedContexts();
     render();
   }
   function showAnswer(entry) {
@@ -5408,22 +5443,7 @@ SOFTWARE.
   function renderReview() {
     const now = Date.now();
     const entry = review.current();
-    const heading = el('div', 'review-heading');
-    heading.append(el('h1', 'heading', '让单词留下来'));
-    if (!entry && !review.waitingUntil) {
-      const shortcut = button('', () => {
-        const saved = get('nutstore-sync', null);
-        if (!saved) { screen = 'settings'; render(); return; }
-        return startSync(saved);
-      }, 'button review-sync');
-      refreshReviewSyncStatus = () => {
-        shortcut.textContent = syncBusy ? '同步中…' : get('nutstore-sync', null) ? '同步数据' : '设置同步';
-        shortcut.disabled = syncBusy;
-      };
-      refreshReviewSyncStatus();
-      heading.append(shortcut);
-    }
-    view.append(heading, el('p', 'subheading', '短时复习，长期积累'));
+    view.append(el('h1', 'heading', '让单词留下来'), el('p', 'subheading', '短时复习，长期积累'));
     if (entry) renderCard(entry);
     else if (review.waitingUntil) renderReviewWait(now, review.waitingUntil);
     else if (review.active) renderRoundDone(now);
@@ -5552,7 +5572,7 @@ SOFTWARE.
     const card = el('div', 'review');
     card.append(el('div', 'muted', `${direction} · ${STUDY_STATES[stateOf(record)]} · 本轮剩余 ${review.remaining}`));
     if (isLeech(record)) card.append(el('p', 'notice leech', `难记词：已忘记 ${record.fsrs.lapses} 次。试试结合原句、词根或自己造句。`));
-    const context = reviewContexts.get(word);
+    const context = savedContexts().get(word);
     let focusTarget;
     if (recall) {
       const prompt = el('div', 'recall-prompt');
@@ -5660,6 +5680,24 @@ SOFTWARE.
     checkBackupSize(file.size);
     download(`lexi-backup-${new Date().toISOString().slice(0, 10)}.json`, file);
   }
+  function exportVolumes(target) {
+    const data = snapshot();
+    validateBackup(data, true);
+    const content = JSON.stringify(data);
+    checkBackupSize(new Blob([content]).size, true);
+    const count = Math.max(2, Math.ceil(content.length / VOLUME_CHARS));
+    const size = Math.ceil(content.length / count);
+    const id = crypto.randomUUID();
+    target.replaceChildren(el('p', 'notice', `共 ${count} 卷，请依次下载并一起保存。恢复时在「导入 JSON 合并」中一次选中全部分卷。`));
+    for (let index = 0; index < count; index++) {
+      const part = { lexiVolume: 1, id, index, count, length: content.length, data: content.slice(index * size, (index + 1) * size) };
+      target.append(button(`下载第 ${index + 1}/${count} 卷`, () => {
+        const file = new Blob([JSON.stringify(part)], { type: 'application/json' });
+        checkBackupSize(file.size);
+        download(`lexi-${data.exportedAt.slice(0, 10)}-${id.slice(0, 8)}-${index + 1}-of-${count}.json`, file);
+      }));
+    }
+  }
   function exportCsv(isBook) {
     const data = snapshot();
     const words = new Map(data.words.map(item => [item.word, item]));
@@ -5678,12 +5716,33 @@ SOFTWARE.
     download(`lexi-${isBook ? 'book' : 'history'}-${new Date().toISOString().slice(0, 10)}.csv`,
       new Blob([csv(rows)], { type: 'text/csv;charset=utf-8' }));
   }
-  async function importFile(file, restoreRules = false) {
-    if (!file) return;
-    checkBackupSize(file.size);
-    let parsed;
-    try { parsed = JSON.parse(await file.text()); } catch { throw new Error('无法读取 JSON 备份，未导入数据'); }
-    const incoming = validateBackup(parsed);
+  async function importFiles(files, restoreRules = false) {
+    if (!files.length) return;
+    const archive = files.length > 1;
+    const invalid = () => { throw new Error('分卷缺失、重复、损坏或不属于同一备份，请一次选中同一组的全部分卷'); };
+    if (files.length > BACKUP_MIB * MIB * ARCHIVE_FACTOR / VOLUME_CHARS) invalid();
+    const parts = [];
+    let parsed, id, length;
+    for (const file of files) {
+      checkBackupSize(file.size);
+      try { parsed = JSON.parse(await file.text()); } catch { throw new Error('无法读取 JSON 备份，未导入数据'); }
+      if (!archive && !parsed?.lexiVolume) break;
+      if (!archive || parsed?.lexiVolume !== 1 || typeof parsed.id !== 'string' || !/^[a-z0-9-]{8,80}$/i.test(parsed.id) ||
+          parsed.count !== files.length || !Number.isInteger(parsed.index) || parsed.index < 0 || parsed.index >= files.length ||
+          parts[parsed.index] !== undefined || typeof parsed.data !== 'string' || parsed.data.length > VOLUME_CHARS ||
+          !Number.isSafeInteger(parsed.length) || parsed.length <= 0 ||
+          (id !== undefined && (parsed.id !== id || parsed.length !== length))) invalid();
+      id = parsed.id;
+      length = parsed.length;
+      parts[parsed.index] = parsed.data;
+    }
+    if (archive) {
+      const content = parts.join('');
+      if (content.length !== length) invalid();
+      checkBackupSize(new Blob([content]).size, true);
+      try { parsed = JSON.parse(content); } catch { invalid(); }
+    }
+    const incoming = validateBackup(parsed, archive);
     function prepare() {
       const local = snapshot();
       let siteRules = local.siteRules;
@@ -5695,8 +5754,8 @@ SOFTWARE.
       const summary = { added: 0, replayed: 0, incomplete: 0, unchangedLog: 0 };
       const merged = mergeBackup(local, incoming, retention, summary);
       const backup = { schemaVersion: 3, ...merged, settings: local.settings, siteRules, exportedAt: local.exportedAt };
-      validateBackup(backup);
-      checkBackupSize(new Blob([JSON.stringify(backup)]).size);
+      validateBackup(backup, archive);
+      checkBackupSize(new Blob([JSON.stringify(backup)]).size, archive);
       const details = `新增进度：${summary.added} 张\n合并并重放：${summary.replayed} 张\n日志不全，保留较新进度：${summary.incomplete} 张\n无需重放，保留较新进度：${summary.unchangedLog} 张` +
         (summary.replayed ? `\n重放使用本机目标记得率 ${Math.round(retention * 100)}%，可能改变下次复习日期。` : '');
       return { local, merged, details };
@@ -5710,15 +5769,16 @@ SOFTWARE.
     if (latest.details !== details) throw new Error('确认期间本机复习进度或设置已变化，未导入数据，请重新选择备份');
     const { merged } = latest;
     try {
-      writeLearningData(merged, latest.local);
+      const changed = writeLearningData(merged, latest.local);
       if (restoreRules) {
         for (const rule of incoming.siteRules) put(ruleKey(rule), rule);
         syncSite();
         put('scope-revision', crypto.randomUUID());
       }
-      notify(); review.reset(); render(); message('合并完成，重复历史已去重');
+      if (changed) notify(true);
+      review.reset(); render(); message('合并完成，重复历史已去重');
     } catch {
-      try { notify(); } catch { /* Storage may still be unavailable. */ }
+      try { notify(true); } catch { /* Storage may still be unavailable. */ }
       if (restoreRules) {
         try { syncSite(); put('scope-revision', crypto.randomUUID()); } catch { /* Retry with the next refresh. */ }
       }
@@ -5782,38 +5842,72 @@ SOFTWARE.
     view.append(scope);
   }
   let syncBusy = false;
+  let syncFailed = false;
   let syncMessage = '';
-  let refreshSyncStatus;
-  let refreshReviewSyncStatus;
-  async function startSync(saved) {
+  let syncForm;
+  function refreshSyncStatus(remoteConfig = false) {
+    if (remoteConfig && !syncBusy) { syncFailed = false; syncMessage = ''; }
+    const saved = get('nutstore-sync', null);
+    const pending = saved && (!saved.lastSyncAt || saved.syncedRevision !== get('revision', null));
+    const label = syncBusy ? '同步中…' : !saved ? '设置同步' : syncFailed ? '同步失败' : pending ? '待同步' : '已同步';
+    syncShortcut.textContent = label;
+    syncShortcut.title = saved && !syncBusy ? label + '，点击同步数据' : label;
+    syncShortcut.setAttribute('aria-label', syncShortcut.title);
+    syncShortcut.classList.toggle('danger', label === '同步失败');
+    syncShortcut.classList.toggle('pending', label === '待同步');
+    syncShortcut.disabled = syncBusy;
+    if (!syncForm) return;
+    const { account, folder, save, sync, clear, status } = syncForm;
+    const lastSync = saved?.lastSyncAt ? `上次成功：${new Date(saved.lastSyncAt).toLocaleString()}` : '';
+    const conflict = syncForm.conflict(saved);
+    status.textContent = conflict ? '其他标签页已更改同步配置。已保留输入，请重新打开设置以加载最新配置。'
+      : [pending && !syncBusy ? '有待同步的学习数据' : '', syncMessage || (saved ? '' : '未配置同步。'), lastSync].filter(Boolean).join(' · ');
+    account.disabled = folder.disabled = save.disabled = syncBusy;
+    sync.disabled = clear.disabled = syncBusy || !saved || conflict;
+  }
+  async function startSync() {
     if (syncBusy) return;
+    const saved = get('nutstore-sync', null);
+    if (syncForm?.conflict(saved)) throw new Error('其他标签页已更改同步配置，请重新打开设置');
+    if (!saved) {
+      if (screen !== 'settings') { screen = 'settings'; render(); }
+      syncForm.account.focus();
+      return;
+    }
+    if (syncForm && (syncForm.account.value.trim() !== saved.account || syncForm.folder.value.trim() !== saved.folder)) {
+      throw new Error('请先保存修改后的同步配置');
+    }
     syncBusy = true;
+    syncFailed = false;
     syncMessage = '正在连接坚果云并合并数据…';
-    refreshSyncStatus?.();
-    refreshReviewSyncStatus?.();
+    refreshSyncStatus();
     try {
       const result = await syncWithNutstore(saved);
       syncMessage = result.message;
-      if (result.changed && !overlay.hidden && !internalLookup && screen !== 'settings' &&
-          !(screen === 'review' && review.presented)) render();
+      if (result.changed && !overlay.hidden && !internalLookup) {
+        if (screen === 'settings') updateBackupUsage(view.querySelector('.backup-usage'));
+        else if (!(screen === 'review' && review.presented)) render();
+      }
       message(result.message);
     } catch (error) {
+      syncFailed = true;
       syncMessage = error.message || '同步失败，请重试';
       showError(error);
     } finally {
       syncBusy = false;
-      refreshSyncStatus?.();
-      refreshReviewSyncStatus?.();
+      refreshSyncStatus();
     }
   }
   function renderNutstore() {
     const section = el('section', 'section');
-    const config = get('nutstore-sync', null);
+    let config = get('nutstore-sync', null);
     const account = el('input'); account.type = 'email'; account.autocomplete = 'off';
     account.placeholder = '输入坚果云账号邮箱';
     account.value = config?.account || ''; account.maxLength = 254;
     const folder = el('input'); folder.autocomplete = 'off'; folder.spellcheck = false;
     folder.value = config?.folder || 'Lexi'; folder.maxLength = 80;
+    const edited = () => account.value !== (config?.account || '') || folder.value !== (config?.folder || 'Lexi');
+    const conflict = saved => saved?.account !== config?.account || saved?.folder !== config?.folder || saved?.password !== config?.password;
     const field = (label, input) => {
       const row = el('label', 'sync-field');
       row.append(el('span', '', label), input);
@@ -5823,6 +5917,7 @@ SOFTWARE.
     status.setAttribute('role', 'status');
     const save = button('保存同步配置', () => {
       if (syncBusy) return;
+      if (conflict(get('nutstore-sync', null))) throw new Error('其他标签页已更改同步配置，请重新打开设置');
       const email = account.value.trim();
       const name = folder.value.trim();
       if (!email || /[:\s\x00-\x1f\x7f]/.test(email) || email.length > 254) throw new Error('请输入正确的坚果云账号');
@@ -5836,42 +5931,49 @@ SOFTWARE.
       if (answer === null) return;
       const password = answer.trim() || existing;
       if (!password || password.length > 512 || /[\x00-\x1f\x7f]/.test(password)) throw new Error('请输入有效的第三方应用密码');
-      put('nutstore-sync', { account: email, folder: name, password,
-        lastSyncAt: existing === password && previous?.folder === name ? previous.lastSyncAt || 0 : 0 });
+      if (conflict(get('nutstore-sync', null))) throw new Error('其他标签页已更改同步配置，请重新打开设置');
+      const next = existing === password && previous?.folder === name ? previous : { account: email, folder: name, password, lastSyncAt: 0 };
+      put('nutstore-sync', next);
+      config = next;
+      account.value = email; folder.value = name;
+      syncFailed = false;
       syncMessage = '同步配置已保存，尚未联网。';
       refreshSyncStatus();
     });
-    const sync = button('立即同步', async () => {
-      if (syncBusy) return;
-      const saved = get('nutstore-sync', null);
-      if (!saved) throw new Error('请先保存坚果云同步配置');
-      if (account.value.trim() !== saved.account || folder.value.trim() !== saved.folder) throw new Error('请先保存修改后的同步配置');
-      await startSync(saved);
-    }, 'button primary');
+    const sync = button('立即同步', startSync, 'button primary');
     const clear = button('清除同步配置', () => {
       if (syncBusy) return;
+      if (conflict(get('nutstore-sync', null))) throw new Error('其他标签页已更改同步配置，请重新打开设置');
       remove('nutstore-sync');
+      config = null;
+      syncFailed = false;
       account.value = ''; folder.value = 'Lexi';
       syncMessage = '已清除本机同步配置；云端和本机词库均保留。';
       refreshSyncStatus();
     });
-    refreshSyncStatus = () => {
-      const saved = get('nutstore-sync', null);
-      const lastSync = saved?.lastSyncAt ? `上次成功：${new Date(saved.lastSyncAt).toLocaleString()}` : '';
-      status.textContent = [syncMessage || (saved ? '已配置，等待手动同步。' : '未配置同步。'), lastSync].filter(Boolean).join(' · ');
-      account.disabled = folder.disabled = save.disabled = syncBusy;
-      sync.disabled = clear.disabled = syncBusy || !saved;
-    };
+    syncForm = { account, folder, save, sync, clear, status, edited, conflict };
     refreshSyncStatus();
     const actions = el('div', 'actions');
     actions.append(save, sync, clear);
     section.append(el('h3', '', '坚果云同步'),
-      el('p', 'notice', '仅手动点击同步时联网，也可从复习概览或本轮完成页同步。先在坚果云创建一个私有一级文件夹（例如 Lexi），在每台设备上使用同一账号和文件夹。'),
+      el('p', 'notice', '点「立即同步」或右上角的同步状态按钮才会连接坚果云。「已同步」表示本机没有新变更。请在坚果云创建私有一级文件夹，各设备使用同一账号和文件夹。'),
       link('如何生成第三方应用密码 ↗', SYNC_HELP), field('坚果云账号', account), field('同步文件夹', folder),
       el('p', 'notice', '点「保存同步配置」后，在弹窗里输入第三方应用密码（不是坚果云登录密码）。'),
       actions, status,
-      el('p', 'notice', '双向合并词条、查词历史（含已保存的阅读上下文和来源）、生词本和复习进度。不传播删除或撤销，其他设备保留的数据可能重新出现。设置与网页禁用规则不同步；应用密码仅保存在本机 Tampermonkey 存储，不写入备份。'));
+      el('p', 'notice', '双向合并词条、查词历史（含已保存的阅读上下文和来源）、生词本和复习进度。逐条或按词删除历史、取消收藏及 Android 上的相应撤销也会同步。设置与网页禁用规则不同步。应用密码仅保存在本机 Tampermonkey 存储，不写入备份。'));
     return section;
+  }
+  function updateBackupUsage(usage) {
+    try {
+      const local = snapshot();
+      const bytes = new Blob([JSON.stringify(local)]).size;
+      const ratio = Math.max(bytes / (BACKUP_MIB * MIB), ...Object.entries(BACKUP_LIMITS).map(([field, limit]) => local[field].length / limit));
+      usage.textContent = `词条 ${local.words.length}/${BACKUP_LIMITS.words} · 历史 ${local.history.length}/${BACKUP_LIMITS.history} · 正向 ${local.book.length}/${BACKUP_LIMITS.book} · 反向 ${local.recall.length}/${BACKUP_LIMITS.recall} · JSON ${(bytes / MIB).toFixed(2)}/${BACKUP_MIB} MiB`;
+      usage.classList.toggle('danger', ratio >= 0.8);
+      if (ratio > ARCHIVE_FACTOR) usage.textContent += '。已超出分卷容量，请先导出 CSV 留存，CSV 无法完整恢复。';
+      else if (ratio > 1) usage.textContent += '。已超出普通备份上限，请导出分卷备份。';
+      else if (ratio >= 0.8) usage.textContent += '。已使用至少 80% 容量，请及时备份。';
+    } catch (error) { usage.textContent = '无法计算容量：' + error.message; }
   }
   function renderSettings() {
     const heading = el('h1', 'heading settings-heading', '设置与数据');
@@ -5880,19 +5982,19 @@ SOFTWARE.
     const save = (key, value, revert, resetReview = true) => {
       try {
         const next = cleanSettings({ ...get('settings', {}), [key]: value });
-        put('settings', next); settings = next; notify();
+        put('settings', next); settings = next;
         if (resetReview) review.reset();
       } catch (error) { revert(); showError(error); }
     };
     const preferences = el('section', 'section');
     preferences.append(el('h3', '', '阅读偏好'));
-    for (const [key, label] of [['auto', '自动划词查询'], ['autoBook', '查词直接进入生词本'], ['context', '保存阅读上下文与来源（仅本地）']]) {
+    for (const [key, label] of [['auto', '自动划词查询'], ['autoBook', '查词直接进入生词本'], ['context', '保存阅读上下文与来源（随历史同步）']]) {
       const row = el('label', 'setting');
       const toggle = el('input'); toggle.type = 'checkbox'; toggle.checked = Boolean(settings[key]);
       toggle.addEventListener('change', () => {
         try {
           settings = cleanSettings({ ...get('settings', {}), [key]: toggle.checked });
-          put('settings', settings); notify();
+          put('settings', settings);
         } catch (error) { toggle.checked = !toggle.checked; showError(error); }
       });
       row.append(el('span', '', label), toggle); preferences.append(row);
@@ -5968,16 +6070,24 @@ SOFTWARE.
       el('p', 'notice', 'Datamuse 官方公告自 2027-02-01 起要求 API key；本版未配置 key，届时该备用接口可能不可用。仍保留缓存、主词典音标及浏览器朗读。'));
     const data = el('section', 'section');
     data.append(el('h3', '', '备份与迁移'));
+    const usage = el('p', 'notice backup-usage');
+    updateBackupUsage(usage);
+    data.append(usage);
     const actions = el('div', 'actions');
-    actions.append(button('导出 JSON 备份', exportBackup),
+    const volumes = el('div', 'actions backup-volumes');
+    actions.append(button('导出 JSON 备份', exportBackup), button('生成分卷备份', () => exportVolumes(volumes)),
       button('导出历史 CSV', () => exportCsv(false)), button('导出生词 CSV', () => exportCsv(true)));
-    const upload = el('input'); upload.type = 'file'; upload.accept = '.json,application/json'; upload.hidden = true;
+    const upload = el('input'); upload.type = 'file'; upload.multiple = true; upload.accept = '.json,application/json'; upload.hidden = true;
     const restoreRow = el('label', 'setting');
     const restoreRules = el('input'); restoreRules.type = 'checkbox'; restoreRules.checked = false;
     restoreRow.append(el('span', '', '导入时添加备份中的网页禁用规则（另行确认）'), restoreRules);
-    upload.addEventListener('change', () => { importFile(upload.files?.[0], restoreRules.checked).catch(showError); upload.value = ''; });
+    upload.addEventListener('change', () => {
+      const files = [...upload.files];
+      upload.value = '';
+      return importFiles(files, restoreRules.checked).catch(showError);
+    });
     actions.append(button('导入 JSON 合并', () => upload.click()));
-    data.append(actions, upload, restoreRow, el('p', 'notice', `JSON 包含完整历史、复习进度和网页禁用规则，导出与导入上限均为 ${BACKUP_MIB} MiB。导入默认保留本机设置与禁用规则，CSV 便于表格查看。`));
+    data.append(actions, volumes, upload, restoreRow, el('p', 'notice', `普通 JSON 和同步上限为 ${BACKUP_MIB} MiB。分卷仅供新版油猴恢复，合计最多 128 MiB，记录上限为普通备份的 4 倍。导入默认保留本机设置与禁用规则，CSV 便于表格查看。`));
     const privacy = el('section', 'section');
     privacy.append(el('h3', '', '服务与隐私'), el('p', 'notice', '查词会向 Free Dictionary API 发送当前单词；缺少对应缓存时，向 MyMemory 发送最多 6 条英文释义、向有道发送当前单词，分别获取并同时显示两路中文。句子翻译先向 Google Translate 发送所选原文，启用回落时失败后依次发送给 Microsoft Translator 和 MyMemory；句子原文和译文不保存到本插件，第三方是否留存由其政策决定。获取音标和词形同样向有道发送单词，词形补全可能另查原形；进行中的有道请求复用。启用额外音标备用来源后，在有道失败且主词典无音标时向 Datamuse 发送当前单词。单词结果成功后本地保存，再次打开直接读取。网页上下文不会发送给词典服务。在线音频和浏览器朗读可能联网。服务可用性、内容与额度由提供方决定。'),
       link('Free Dictionary API', 'https://dictionaryapi.dev/'), document.createTextNode(' · '),
@@ -5989,21 +6099,40 @@ SOFTWARE.
     const cleanup = el('section', 'section');
     cleanup.append(el('h3', '', '清理数据'));
     const cleanActions = el('div', 'actions');
-    cleanActions.append(button('清空查词历史', () => {
-      if (!confirm('清空全部查词事件？词条缓存、生词本和复习进度会保留。建议先导出备份。')) return;
-      for (const key of GM_listValues().filter(key => key.startsWith(PREFIX + 'event:'))) GM_deleteValue(key);
-      notify(); render(); message('查词历史已清空');
-    }, 'button danger'), button('删除全部 Lexi 数据', () => {
+    function clearHistory(propagate) {
+      const keys = GM_listValues().filter(key => key.startsWith(PREFIX + 'event:'));
+      if (!keys.length) { message('本机没有查词历史'); return; }
+      const scope = propagate
+        ? '下次手动同步会将这些记录的删除传给其他设备。尚未下载到本机的记录不受影响。'
+        : '云端历史会保留，再次同步时可能恢复到本机。';
+      if (!confirm(`清空本机现有的 ${keys.length} 条查词历史？${scope}词条缓存、生词本和复习进度保留。建议先导出备份。`)) return;
+      if (propagate && !confirm('确认跨设备删除这些历史？其他设备同步后也会删除这些记录。')) return;
+      let removed = 0;
+      try {
+        for (const key of keys) {
+          if (propagate) {
+            const id = key.slice((PREFIX + 'event:').length);
+            deleteLearningRecords('history', id, ['event:' + id]);
+          } else GM_deleteValue(key);
+          removed++;
+        }
+      } finally {
+        if (removed) { notify(true); render(); }
+      }
+      message(propagate ? '已清空，下次手动同步将传播删除' : '已清空本机历史，云端记录保留');
+    }
+    cleanActions.append(button('仅清空本机历史', () => clearHistory(false), 'button danger'),
+      button('跨设备清空历史', () => clearHistory(true), 'button danger'), button('删除全部 Lexi 数据', () => {
       if (prompt('此操作不可撤销，请先导出备份。输入“删除全部”以清除本机所有 Lexi 数据与同步配置（不删除云端文件）：') !== '删除全部') return;
       stopActivity();
       for (const key of GM_listValues().filter(key => key.startsWith(PREFIX))) GM_deleteValue(key);
       settings = { ...DEFAULTS }; selectedWord = ''; review.reset();
       launcherPosition = null; positionLauncher();
       scopeFilter = ''; scopePage = 0;
-      syncMessage = '';
+      syncMessage = ''; syncFailed = false;
       for (const state of Object.values(libraryState)) Object.assign(state, { filter: '', page: 0 });
       syncSite(); put('scope-revision', crypto.randomUUID());
-      notify(); render(); message('Lexi 数据已删除');
+      notify(true); render(); message('Lexi 数据已删除');
     }, 'button danger'));
     cleanup.append(cleanActions);
     view.append(preferences, study, chinese, phonetics, renderNutstore(), data, privacy, cleanup);
@@ -6101,7 +6230,7 @@ SOFTWARE.
   });
   document.addEventListener('pointercancel', () => { selectionPointerDown = false; });
   return {
-    applySite, refresh, showError,
+    applySite, refresh, refreshSyncStatus, showError,
     open: nextScreen => {
       if (!host.isConnected) document.documentElement.append(host);
       launcher.hidden = currentSite.disabled;
@@ -6110,6 +6239,12 @@ SOFTWARE.
   };
   }
   GM_addValueChangeListener(PREFIX + 'revision', (_name, _old, _next, remote) => {
+    if (remote) { try { ui?.refresh(); } catch (error) { reportError(error); } }
+  });
+  GM_addValueChangeListener(PREFIX + 'nutstore-sync', (_name, _old, _next, remote) => {
+    if (remote) { try { ui?.refreshSyncStatus(true); } catch (error) { reportError(error); } }
+  });
+  GM_addValueChangeListener(PREFIX + 'settings', (_name, _old, _next, remote) => {
     if (remote) { try { ui?.refresh(); } catch (error) { reportError(error); } }
   });
   GM_addValueChangeListener(PREFIX + 'scope-revision', (_name, _old, _next, remote) => {

@@ -9,7 +9,7 @@ export async function installMobileLayoutFixture(page, source) {
       const entry = {
         word, fetchedAt: now, phonetic: '/test/', phoneticSource: 'youdao',
         wordForms: { base: word, forms: [] }, audio: '', sourceUrl: '', license: { name: '', url: '' },
-        meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A small moment of discovery.', example: 'Reading brings discovery. '.repeat(30) }] }],
+        meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A small moment of discovery.', example: 'Reading brings discovery. '.repeat(23) }] }],
         translation: '发现的瞬间', translationSource: '1. noun: A small moment of discovery.',
         translatedAt: now, youdaoTranslation: '发现；察觉', youdaoTranslatedAt: now
       };
@@ -62,7 +62,7 @@ export async function mobileLayoutMetrics(page) {
       viewport: { width: viewport.width, height: viewport.height, scale: viewport.scale },
       studio: rect('.studio'), top: rect('.top'), list, row: rect('.library-row'),
       searchInput: rect('.search input'), searchButton: rect('.search .button'), searchField: rect('.search-field'),
-      searchGroup: rect('.search'), closeButton: rect('.top .close-studio'),
+      searchGroup: rect('.search'), syncButton: rect('.top .sync-shortcut'), closeButton: rect('.top .close-studio'),
       groupDivider: getComputedStyle(root.querySelector('.search')).borderRightWidth,
       searchFieldBackground: getComputedStyle(root.querySelector('.search-field')).backgroundColor,
       searchInputBackground: inputStyle.backgroundColor,
@@ -95,8 +95,9 @@ export function checkSearchTypography(result, mobile, width) {
     if (!condition) throw new Error(message + ': ' + JSON.stringify(result));
   };
   check(result.groupDivider !== '0px' && result.searchButton.right < result.searchGroup.right
-    && result.searchGroup.right < result.closeButton.left,
-  'Search and close are visually separated without overlapping');
+    && result.searchGroup.right < result.syncButton.left && result.syncButton.right < result.closeButton.left
+    && result.syncButton.height * result.viewport.scale >= (mobile ? 44 : 40) - 0.1,
+  'Sync fits between search and close with a usable touch target');
   check(result.searchFieldBackground !== 'rgba(0, 0, 0, 0)' && result.searchInputBackground === 'rgba(0, 0, 0, 0)'
     && result.searchButton.left >= result.searchField.left && result.searchButton.right < result.searchField.right
     && result.searchButton.top > result.searchField.top && result.searchButton.bottom < result.searchField.bottom,

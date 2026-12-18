@@ -403,7 +403,7 @@ test('disable stops active playback; clearing history keeps rules and deleting a
   assert.equal(paused, 1);
   await app.menus.get('管理网页启用范围')();
   await app.click(findButton(app.shadow, '设置'));
-  await app.click(findButton(app.shadow, '清空查词历史'));
+  await app.click(findButton(app.shadow, '仅清空本机历史'));
   assert.equal(app.storage.has(app.prefix + 'disabled:domain:docs.example.com'), true);
   assert.equal(app.storage.has(app.prefix + 'disabled:domain:news.example.com'), true);
   app.context.prompt = () => '删除全部';
@@ -625,17 +625,69 @@ test('JSON backups above the old 5 MiB limit restore vocabulary, repeated histor
   }
 });
 
-test('JSON export refuses a collection beyond the restore record limit without downloading a backup', async () => {
+test('over-limit collections require complete volumes and restore even when selected out of order', async () => {
   const app = setup();
-  await app.click(findButton(app.shadow, '设置'));
   const template = app.storage.get(app.prefix + 'word:alpha');
   for (let i = 0; i < 9999; i++) {
     const word = 'fixture' + String.fromCharCode(97 + Math.floor(i / 676), 97 + Math.floor(i / 26) % 26, 97 + i % 26);
     app.storage.set(app.prefix + 'word:' + word, { ...template, word });
   }
+  await app.click(findButton(app.shadow, '设置'));
+  assert.match(app.shadow.querySelector('.backup-usage').textContent, /10001.*已超出/);
   await app.click(findButton(app.shadow, '导出 JSON 备份'));
   assert.match(app.shadow.querySelector('.toast').textContent, /备份超过记录上限/);
   assert.equal(app.downloads.size, 0);
+  await app.click(findButton(app.shadow, '生成分卷备份'));
+  const buttons = app.shadow.querySelector('.backup-volumes').querySelectorAll('button');
+  assert.ok(buttons.length >= 2);
+  for (const button of buttons) {
+    await app.click(button);
+    app.context.window.listeners.focus.listener();
+    assert.ok(app.shadow.contains(button));
+  }
+  const files = [...app.downloads.values()];
+  const restored = setup();
+  await restored.click(findButton(restored.shadow, '设置'));
+  const upload = restored.shadow.querySelectorAll('input').find(node => node.type === 'file');
+  const submit = async files => {
+    upload.files = files;
+    await upload.listeners.change.listener();
+    return restored.shadow.querySelector('.toast').textContent;
+  };
+  const mixed = { ...JSON.parse(await files[0].text()), id: 'mismatched-id' };
+  const before = restored.storage.size;
+  for (const invalid of [files.slice(1), [files[1], ...files.slice(1)], [new Blob([JSON.stringify(mixed)]), ...files.slice(1)]]) {
+    assert.match(await submit(invalid), /分卷缺失/);
+    assert.equal(restored.storage.size, before);
+  }
+  assert.match(await submit(files.reverse()), /合并完成/);
+  assert.equal([...restored.storage.keys()].filter(k => k.startsWith(app.prefix + 'word:')).length, 10001);
+});
+
+test('one key enumeration per snapshot includes rules only in backups and omits unrelated storage', async () => {
+  const app = await setupNutstore();
+  const { storage, prefix, context, shadow, click, downloads } = app;
+  const rule = { type: 'domain', value: 'sample.example.com' };
+  storage.set(prefix + 'disabled:domain:sample.example.com', rule);
+  storage.set('other:word:alpha', 'unrelated');
+  storage.set(prefix + 'constructor:ignored', 'unrelated');
+  const list = context.GM_listValues;
+  let calls = 0;
+  context.GM_listValues = () => { calls++; return list(); };
+  await click(findButton(shadow, '导出 JSON 备份'));
+  assert.equal(calls, 1);
+  const backup = JSON.parse(await [...downloads.values()][0].text());
+  assert.deepEqual(backup.siteRules, [rule]);
+  assert.deepEqual(backup.history.map(e => e.id), app.events.map(e => e.id));
+  assert.equal(backup.words.length, 2);
+  const { files, connect } = nutstoreFixture();
+  connect(app, 1);
+  await app.start(); await app.finish();
+  assert.equal(calls, 2);
+  const synced = JSON.parse([...files.values()][0]);
+  assert.equal(synced.siteRules, undefined);
+  assert.deepEqual(synced.book, backup.book);
+  assert.deepEqual(synced.history.map(e => e.id), backup.history.map(e => e.id));
 });
 
 test('JSON import refuses a union above the history cap without changing storage', async () => {
@@ -676,7 +728,7 @@ test('JSON import writes only changed records and publishes a revision after a p
   upload.files = [new Blob([JSON.stringify({ schemaVersion: 3, words, history: [], book: [], recall: [] })])];
   upload.listeners.change.listener();
   await new Promise(setImmediate);
-  assert.deepEqual(applied, [prefix + 'word:gamma', prefix + 'revision']);
+  assert.deepEqual(applied, [prefix + 'word:gamma', prefix + 'history-revision', prefix + 'revision']);
   assert.ok(storage.has(prefix + 'word:gamma'));
   assert.ok(!storage.has(prefix + 'word:delta'));
   assert.match(shadow.querySelector('.toast').textContent, /部分更改可能已应用/);
@@ -778,11 +830,29 @@ function nutstoreFixture(entries = []) {
   return { files, connect };
 }
 
-test('review sync shortcut directs unconfigured users to settings without a request', async () => {
-  const app = setup();
-  await app.click(findButton(app.shadow, '复习'));
-  await app.click(findButton(app.shadow, '设置同步'));
-  assert.ok(findButton(app.shadow, '保存同步配置'));
+test('every studio tab shares one top sync shortcut that focuses setup without losing edits', async () => {
+  const { shadow, click } = setup();
+  const shortcut = findButton(shadow.querySelector('.top'), '设置同步');
+  for (const tab of shadow.querySelectorAll('.tab')) {
+    await click(tab);
+    assert.deepEqual(shadow.querySelectorAll('.sync-shortcut'), [shortcut]);
+    await click(shortcut);
+    assert.equal(shadow.activeElement.type, 'email');
+  }
+  shadow.activeElement.value = 'draft@example.com';
+  await click(shortcut);
+  assert.equal(shadow.activeElement.value, 'draft@example.com');
+});
+
+test('header sync respects unsaved settings and clearing the configuration', async () => {
+  const { shadow, click, requests } = await setupNutstore();
+  const shortcut = findButton(shadow.querySelector('.top'), '待同步');
+  shadow.querySelector('.sync-field').querySelector('input').value = 'draft@example.com';
+  await click(shortcut);
+  assert.match(shadow.querySelector('.toast').textContent, /请先保存修改后的同步配置/);
+  assert.equal(requests.length, 0);
+  await click(findButton(shadow, '清除同步配置'));
+  assert.equal(shortcut.textContent, '设置同步');
 });
 
 test('review completion sync uploads the saved grade and reports errors', async () => {
@@ -790,23 +860,23 @@ test('review completion sync uploads the saved grade and reports errors', async 
   const { files, connect } = nutstoreFixture();
   connect(app, 1);
   await openReview(app);
-  assert.equal(findButton(app.shadow, '同步数据'), undefined, 'the shortcut does not occupy the card');
+  assert.ok(findButton(app.shadow.querySelector('.top'), '待同步'));
   await app.click(findButton(app.shadow, '记得'));
   assert.ok(textOf(app.shadow.querySelector('.review')).includes('本轮已完成'));
-  await app.click(findButton(app.shadow, '同步数据'));
+  await app.click(findButton(app.shadow, '待同步'));
   for (let i = 0; i < 30 && findButton(app.shadow, '同步中'); i++) await new Promise(setImmediate);
-  assert.ok(findButton(app.shadow, '同步数据'), 'sync has settled');
+  assert.ok(findButton(app.shadow, '已同步'), 'sync has settled');
   const snapshot = JSON.parse([...files.values()][0]);
   assert.equal(snapshot.book[0].lastGrade, 'good');
   assert.match(app.shadow.querySelector('.toast').textContent, /同步完成/);
   files.set('lexi-sync.json', 'invalid');
-  await app.click(findButton(app.shadow, '同步数据'));
+  await app.click(findButton(app.shadow, '已同步'));
   for (let i = 0; i < 30 && findButton(app.shadow, '同步中'); i++) await new Promise(setImmediate);
-  assert.ok(findButton(app.shadow, '同步数据'), 'failed sync has settled');
+  assert.ok(findButton(app.shadow, '同步失败'), 'failed sync has settled');
   assert.match(app.shadow.querySelector('.toast').textContent, /不是有效的 Lexi JSON/);
 });
 
-test('review shortcut shares the sync lock and does not interrupt a card started during sync', async () => {
+test('header sync shares the settings lock and does not interrupt a card started during sync', async () => {
   const app = await setupNutstore();
   const remote = JSON.stringify({ schemaVersion: 3,
     words: [{ ...app.storage.get(app.prefix + 'word:beta'), word: 'gamma' }], history: [], book: [], recall: [] });
@@ -817,8 +887,8 @@ test('review shortcut shares the sync lock and does not interrupt a card started
     release = respond;
     return true;
   });
-  await app.click(findButton(app.shadow, '复习'));
-  await app.click(findButton(app.shadow, '同步数据'));
+  await app.click(findButton(app.shadow, '生词本'));
+  await app.click(findButton(app.shadow, '待同步'));
   assert.equal(findButton(app.shadow, '同步中').disabled, true);
   await app.click(findButton(app.shadow, '设置'));
   assert.equal(findButton(app.shadow, '立即同步').disabled, true);
@@ -835,6 +905,37 @@ test('review shortcut shares the sync lock and does not interrupt a card started
   assert.equal(app.shadow.querySelector('.review-answer'), answer);
   await app.click(findButton(app.shadow, '记得'));
   assert.equal(app.storage.get(app.prefix + 'study:alpha').lastGrade, 'good');
+});
+
+test('sync state survives reload, ignores preferences and tracks grades, remote edits and retry', async () => {
+  const app = await setupNutstore();
+  const { storage, prefix, shadow, click, valueListeners, menus } = app;
+  const { files, connect } = nutstoreFixture();
+  connect(app, 1);
+  const label = () => shadow.querySelector('.sync-shortcut').textContent;
+  await app.start(); await app.finish();
+  assert.equal(label(), '已同步');
+  await menus.get('暂停 / 开启自动划词')();
+  assert.equal(label(), '已同步');
+  const other = setup();
+  for (const [key, value] of storage) other.storage.set(key, value);
+  other.context.window.listeners.focus.listener();
+  assert.equal(other.shadow.querySelector('.sync-shortcut').textContent, '已同步');
+  await openReview(app);
+  await click(findButton(shadow, '记得'));
+  assert.equal(label(), '待同步');
+  await click(findButton(shadow, '设置'));
+  await app.start(); await app.finish();
+  assert.equal(label(), '已同步');
+  storage.set(prefix + 'revision', 'changed');
+  valueListeners.get(prefix + 'revision')('', null, null, true);
+  assert.equal(label(), '待同步');
+  files.set('lexi-sync.json', 'invalid');
+  await app.start(); await app.finish();
+  assert.equal(label(), '同步失败');
+  files.delete('lexi-sync.json');
+  await click(findButton(shadow, '同步失败')); await app.finish();
+  assert.equal(label(), '已同步');
 });
 
 test('Nutstore round-trips phone and desktop data without any ETag or reconfiguration', async () => {
@@ -902,6 +1003,52 @@ test('Nutstore propagates library deletions to a second device despite the legac
   assert.equal(files.get('lexi-sync.json'), legacy);
   const snapshot = JSON.parse([...files.entries()].find(([name]) => name !== 'lexi-sync.json')[1]);
   assert.equal(snapshot.deletions.length, 2);
+});
+
+test('history clearing distinguishes local restore, cancellation and cross-device deletion', async () => {
+  const app = await setupNutstore(), desktop = await setupNutstore();
+  const { storage, prefix, context, shadow, click, events } = app;
+  const legacy = { schemaVersion: 3, words: ['alpha', 'beta'].map(w => storage.get(prefix + 'word:' + w)),
+    history: events, book: [], recall: [] };
+  const { connect } = nutstoreFixture([['lexi-sync.json', JSON.stringify(legacy)]]);
+  connect(app, 1);
+  connect(desktop, 2);
+  const count = client => [...client.storage.keys()].filter(k => k.startsWith(prefix + 'event:')).length;
+  const prompts = [];
+  context.confirm = prompt => { prompts.push(prompt); return true; };
+  await click(findButton(shadow, '仅清空本机历史'));
+  assert.match(prompts[0], /可能恢复/);
+  assert.equal(count(app), 0);
+  await app.start(); await app.finish();
+  assert.equal(count(app), 3);
+  context.confirm = prompt => !prompt.startsWith('确认跨设备');
+  await click(findButton(shadow, '跨设备清空历史'));
+  assert.equal(count(app), 3);
+  context.confirm = () => true;
+  await click(findButton(shadow, '跨设备清空历史'));
+  await app.start(); await app.finish();
+  await desktop.start(); await desktop.finish();
+  for (const client of [app, desktop]) {
+    assert.equal(count(client), 0);
+    assert.ok(client.storage.has(prefix + 'study:alpha'));
+    assert.ok(client.storage.has(prefix + 'word:beta'));
+  }
+});
+
+test('sync drafts survive window focus and remote config changes cannot silently overwrite them', async () => {
+  const { context, storage, prefix, shadow, valueListeners, config, click } = await setupNutstore();
+  const account = shadow.querySelector('.sync-field').querySelector('input');
+  account.value = 'draft@example.com';
+  account.focus();
+  context.window.listeners.focus.listener();
+  assert.equal(shadow.querySelector('.sync-field').querySelector('input'), account);
+  assert.equal(shadow.activeElement, account);
+  storage.set(prefix + 'nutstore-sync', { ...config(), folder: 'changed' });
+  valueListeners.get(prefix + 'nutstore-sync')('', null, null, true);
+  assert.equal(account.value, 'draft@example.com');
+  assert.match(textOf(shadow.querySelector('.view')), /其他标签页已更改/);
+  await click(findButton(shadow, '保存同步配置'));
+  assert.equal(config().folder, 'changed');
 });
 
 test('Nutstore first sync is manual, creates a new file, and does not export credentials', async () => {
@@ -1500,13 +1647,21 @@ test('round limit keeps all remaining due words available and today counts disti
     storage.set(prefix + 'word:' + word, { ...storage.get(prefix + 'word:alpha'), word });
     storage.set(prefix + 'study:' + word, { ...storage.get(prefix + 'study:alpha'), word });
   }
+  const read = app.context.GM_getValue;
+  let eventReads = 0;
+  app.context.GM_getValue = (key, fallback) => {
+    if (key.startsWith(prefix + 'event:')) eventReads++;
+    return read(key, fallback);
+  };
   await openReview(app);
+  assert.equal(eventReads, 3);
   for (let i = 0; i < 20; i++) {
     await click(findButton(shadow, '显示释义'));
     await click(findButton(shadow, '记得'));
   }
   assert.ok(shadow.querySelector('.review').querySelector('p').textContent.includes('还有 1 张待学'));
   await click(findButton(shadow, '继续下一轮'));
+  assert.equal(eventReads, 3, 'grading and starting another round reuse the context index');
   await click(findButton(shadow, '显示释义'));
   await click(findButton(shadow, '记得'));
   await click(findButton(shadow, '返回复习概览'));
@@ -3540,6 +3695,20 @@ test('saving uses the grading time, and an answer open over 10 minutes needs rec
     await click(findButton(shadow, '记得'));
     assert.deepEqual(json(storage.get(prefix + 'study:alpha')), schedule(original, 'good', shownAt + wait));
   }
+});
+
+test('deleting saved history invalidates review contexts without resetting the current card', async () => {
+  const app = setup();
+  const { shadow, storage, prefix, click } = app;
+  storage.set(prefix + 'event:context-event-1', { word: 'alpha', id: 'context-event-1', at: 10, context: 'The Alpha wolf.' });
+  storage.set(prefix + 'event:context-event-2', { word: 'alpha', id: 'context-event-2', at: 11, context: 'No match.' });
+  await openReview(app);
+  assert.equal(textOf(shadow.querySelector('.context-line')), 'The Alpha wolf.');
+  await click(findButton(shadow, '设置'));
+  await click(findButton(shadow, '跨设备清空历史'));
+  await click(findButton(shadow, '复习'));
+  assert.equal(currentWord(shadow), 'alpha');
+  assert.equal(shadow.querySelector('.context-line'), null);
 });
 
 test('saved reading context appears on the card with the word highlighted', async () => {
