@@ -1493,9 +1493,17 @@ test('review hides answers until recalled, shows state-only feedback and persist
   const original = structuredClone(storage.get(prefix + 'study:alpha'));
   await openReview(app);
   assert.equal(shadow.querySelector('.review-answer'), null);
+  const footer = shadow.querySelector('.review-grade-bar');
+  const view = shadow.querySelector('.view');
+  assert.equal(footer.hidden, true);
+  assert.ok(view.querySelector('.review-grades'));
   for (const label of ['忘记', '困难', '记得', '轻松']) assert.ok(findButton(shadow, label));
   await click(findButton(shadow, '显示释义'));
   assert.ok(shadow.querySelector('.review-answer').querySelector('.sense'));
+  assert.equal(footer.hidden, false);
+  assert.equal(footer.parentElement, view.parentElement);
+  assert.equal(view.querySelector('.review-grades'), null);
+  assert.deepEqual(footer.querySelectorAll('button').map(textOf), ['忘记', '困难', '记得', '轻松']);
   for (const label of ['忘记', '困难', '记得', '轻松']) {
     const action = findButton(shadow, label);
     assert.ok(action);
@@ -1508,6 +1516,8 @@ test('review hides answers until recalled, shows state-only feedback and persist
   const saved = storage.get(prefix + 'study:alpha');
   assert.deepEqual(JSON.parse(JSON.stringify(saved)), schedule(original, 'good', context.Date.now()));
   assert.ok(shadow.querySelector('.review').querySelector('h2').textContent.includes('本轮已完成'));
+  assert.equal(footer.hidden, true);
+  assert.equal(footer.querySelector('button'), null);
   await click(findButton(shadow, '返回复习概览'));
   assert.deepEqual(shadow.querySelectorAll('.stat').map(node => node.querySelector('strong').textContent), ['0', '0', '1', '1']);
   assert.equal(shadow.querySelector('.review-plan').querySelector('.term').textContent, 'alpha');
@@ -1522,7 +1532,7 @@ test('review grade guide explains all four grades without changing progress', as
     if (revealed) await click(findButton(shadow, '显示释义'));
     const trigger = shadow.querySelector('.review-grade-help');
     const guide = shadow.querySelector('.review-grade-guide');
-    assert.equal(shadow.querySelector('.review-grades').children.at(-1), trigger);
+    assert.equal(shadow.querySelector(revealed ? '.review-card-heading' : '.review-grades').children.at(-1), trigger);
     assert.equal(trigger.getAttribute('aria-controls'), guide.id);
     assert.equal(trigger.getAttribute('aria-expanded'), 'false');
     assert.equal(guide.hidden, true);
@@ -3318,10 +3328,12 @@ test('review internal lookup preserves the revealed card and blocks grading unti
   await openReview(app);
   await click(findButton(shadow, '显示释义'));
   const original = shadow.querySelector('.review-answer');
+  const footer = shadow.querySelector('.review-grade-bar');
   const before = json(storage.get(prefix + 'study:alpha'));
   shadow.querySelector('.view').scrollTop = 81;
   await selectInside(app, original.querySelector('.definition'), 'beta');
   assert.equal(shadow.querySelector('.view').querySelector('.word').textContent, 'beta');
+  assert.equal(footer.hidden, true);
   assert.ok(storage.has(prefix + 'study:beta'), 'temporary lookup respects automatic bookmarking');
   assert.equal(historyOf(app).at(-1).word, 'beta');
   await press(app, '1');
@@ -3331,6 +3343,7 @@ test('review internal lookup preserves the revealed card and blocks grading unti
   await press(app, 'Escape');
   assert.equal(shadow.querySelector('.overlay').hidden, false);
   assert.equal(shadow.querySelector('.review-answer'), original);
+  assert.equal(footer.hidden, false);
   assert.equal(shadow.querySelector('.view').scrollTop, 81);
   assert.equal(shadow.activeElement, findButton(shadow, '记得'));
   await press(app, '3');

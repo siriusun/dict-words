@@ -440,9 +440,7 @@ private fun LexiApp(startQuery: String, source: String, reviewBeforeLookup: Bool
                                 section = Section.Search.name
                             })
                         }
-                        Section.Review -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
-                            ReviewPage(database, settings, syncRevision, onSelection)
-                        }
+                        Section.Review -> ReviewPage(database, settings, syncRevision, onSelection)
                         Section.Settings -> Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState())) {
                             SettingsPage(
                         settings = settings,
@@ -1079,6 +1077,7 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
     ) { mutableStateOf(null) }
     var error by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val pronunciationPlayer = remember(context) { PronunciationPlayer(context) }
@@ -1095,7 +1094,10 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
     LaunchedEffect(database, settings, syncRevision) {
         val previous = current
         reload(previous?.word)
-        if (previous != null && (current?.word != previous.word || current?.kind != previous.kind)) revealed = false
+        if (previous != null && (current?.word != previous.word || current?.kind != previous.kind)) {
+            revealed = false
+            scroll.scrollTo(0)
+        }
     }
     LaunchedEffect(queue.isEmpty(), nextAvailableAt, settings) {
         val due = nextAvailableAt
@@ -1121,6 +1123,7 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
                 undo = updatedRow to selected
                 reload()
                 revealed = false
+                scroll.scrollTo(0)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1140,6 +1143,7 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
                 undo = null
                 reload(latest.second.word)
                 revealed = true
+                scroll.scrollTo(0)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1150,99 +1154,115 @@ private fun ReviewPage(database: LexiDatabase, settings: ReviewSettings, syncRev
     }
     val row = current
     val entry = word
-    Text("${queue.size} 张在本轮 · ${settings.newPerDay} 张新词上限", modifier = Modifier.padding(top = 6.dp))
-    if (row == null || entry == null) {
-        Spacer(Modifier.height(28.dp))
-        Text(nextAvailableAt?.let { "下一张可复习时间：${formatTime(it)}" } ?: "当前没有可复习卡片")
-    } else {
-        LexiCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
-            Column(Modifier.padding(24.dp)) {
-        Spacer(Modifier.height(8.dp))
-        Text(if (row.kind == "recall") "看中文/释义想英文" else "看英文回忆释义", style = MaterialTheme.typography.labelLarge)
-        val chinesePrompt = entry.youdaoTranslation ?: entry.translation?.takeIf { translationMatches(entry) }
-        val reversePrompt = chinesePrompt ?: entry.meanings.firstOrNull()?.definitions?.firstOrNull()?.definition.orEmpty()
-        if (row.kind == "recall") {
-            val prompt = maskTarget(reversePrompt, entry.word)
-            val modifier = Modifier.padding(top = 16.dp)
-            val style = MaterialTheme.typography.titleLarge
-            if (chinesePrompt == null) {
-                LookupSelectionText(prompt, style, MaterialTheme.colorScheme.onSurface, modifier, onSelection)
+    val showFixedGrades = revealed && row != null && entry != null
+    Column(Modifier.fillMaxSize()) {
+        Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll)) {
+            Text("${queue.size} 张在本轮 · ${settings.newPerDay} 张新词上限", modifier = Modifier.padding(top = 6.dp))
+            if (row == null || entry == null) {
+                Spacer(Modifier.height(28.dp))
+                Text(nextAvailableAt?.let { "下一张可复习时间：${formatTime(it)}" } ?: "当前没有可复习卡片")
             } else {
-                Text(prompt, style = style, modifier = modifier)
-            }
-        } else {
-            val focusRequester = remember { FocusRequester() }
-            var focusRequested by remember { mutableStateOf(false) }
-            Text(entry.word, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Serif,
-                modifier = Modifier.padding(top = 16.dp)
-                    .focusRequester(focusRequester)
-                    .onPreviewKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                        when {
-                            event.key == Key.Z && (event.isCtrlPressed || event.isMetaPressed) && undo != null -> { undoLast(); true }
-                            event.key == Key.Spacebar && !revealed -> { revealed = true; true }
-                            event.key == Key.Spacebar && revealed -> { submit(ReviewRating.Good); true }
-                            event.key == Key.Enter && !revealed -> { revealed = true; true }
-                            event.key == Key.Enter && revealed -> { submit(ReviewRating.Good); true }
-                            event.key == Key.One -> { submit(ReviewRating.Again); true }
-                            event.key == Key.Two -> { submit(ReviewRating.Hard); true }
-                            event.key == Key.Three -> { submit(ReviewRating.Good); true }
-                            event.key == Key.Four -> { submit(ReviewRating.Easy); true }
-                            else -> false
+                LexiCard(Modifier.fillMaxWidth().padding(top = 18.dp)) {
+                    Column(Modifier.padding(24.dp)) {
+                        Spacer(Modifier.height(8.dp))
+                        Text(if (row.kind == "recall") "看中文/释义想英文" else "看英文回忆释义", style = MaterialTheme.typography.labelLarge)
+                        val chinesePrompt = entry.youdaoTranslation ?: entry.translation?.takeIf { translationMatches(entry) }
+                        val reversePrompt = chinesePrompt ?: entry.meanings.firstOrNull()?.definitions?.firstOrNull()?.definition.orEmpty()
+                        if (row.kind == "recall") {
+                            val prompt = maskTarget(reversePrompt, entry.word)
+                            val modifier = Modifier.padding(top = 16.dp)
+                            val style = MaterialTheme.typography.titleLarge
+                            if (chinesePrompt == null) {
+                                LookupSelectionText(prompt, style, MaterialTheme.colorScheme.onSurface, modifier, onSelection)
+                            } else {
+                                Text(prompt, style = style, modifier = modifier)
+                            }
+                        } else {
+                            val focusRequester = remember { FocusRequester() }
+                            var focusRequested by remember { mutableStateOf(false) }
+                            Text(entry.word, style = MaterialTheme.typography.headlineLarge, fontFamily = FontFamily.Serif,
+                                modifier = Modifier.padding(top = 16.dp)
+                                    .focusRequester(focusRequester)
+                                    .onPreviewKeyEvent { event ->
+                                        if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                        when {
+                                            event.key == Key.Z && (event.isCtrlPressed || event.isMetaPressed) && undo != null -> { undoLast(); true }
+                                            event.key == Key.Spacebar && !revealed -> { revealed = true; true }
+                                            event.key == Key.Spacebar && revealed -> { submit(ReviewRating.Good); true }
+                                            event.key == Key.Enter && !revealed -> { revealed = true; true }
+                                            event.key == Key.Enter && revealed -> { submit(ReviewRating.Good); true }
+                                            event.key == Key.One -> { submit(ReviewRating.Again); true }
+                                            event.key == Key.Two -> { submit(ReviewRating.Hard); true }
+                                            event.key == Key.Three -> { submit(ReviewRating.Good); true }
+                                            event.key == Key.Four -> { submit(ReviewRating.Easy); true }
+                                            else -> false
+                                        }
+                                    }
+                                    .focusable()
+                                    .onGloballyPositioned { coordinates ->
+                                        if (!focusRequested && coordinates.isAttached) {
+                                            focusRequested = true
+                                            focusRequester.requestFocus()
+                                        }
+                                    })
                         }
-                    }
-                    .focusable()
-                    .onGloballyPositioned { coordinates ->
-                        if (!focusRequested && coordinates.isAttached) {
-                            focusRequested = true
-                            focusRequester.requestFocus()
+                        if (revealed) {
+                            if (row.kind == "recall") Text(entry.word, style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
+                            Text(entry.phonetic, modifier = Modifier.padding(top = 8.dp))
+                            androidx.compose.material3.IconButton(onClick = { pronunciationPlayer.play(entry.word) }) {
+                                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
+                            }
                         }
-                    })
-        }
-        if (revealed) {
-            if (row.kind == "recall") Text(entry.word, style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Serif)
-            Text(entry.phonetic, modifier = Modifier.padding(top = 8.dp))
-            androidx.compose.material3.IconButton(onClick = { pronunciationPlayer.play(entry.word) }) {
-                Icon(Icons.AutoMirrored.Filled.VolumeUp, contentDescription = "播放发音")
-            }
-        }
-        Spacer(Modifier.height(20.dp))
-        if (!revealed) {
-            TextButton(onClick = { revealed = true }, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
-                Text("显示答案")
-            }
-        }
-        val compactGrades = LocalConfiguration.current.screenWidthDp < 360 || LocalDensity.current.fontScale > 1.25f
-        val colors = MaterialTheme.colorScheme
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            ReviewRating.entries.chunked(if (compactGrades) 2 else 4).forEach { ratings ->
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ratings.forEach { rating ->
-                        OutlinedButton(
-                            onClick = { submit(rating) },
-                            enabled = !busy,
-                            modifier = Modifier.weight(1f),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = colors.surface,
-                                contentColor = colors.onSurface,
-                            ),
-                            border = BorderStroke(1.dp, colors.onSurfaceVariant.copy(alpha = if (busy) 0.12f else 0.66f)),
-                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 12.dp),
-                        ) { Text(rating.label) }
+                        Spacer(Modifier.height(20.dp))
+                        if (!revealed) {
+                            TextButton(onClick = { revealed = true }, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
+                                Text("显示答案")
+                            }
+                            ReviewGradeButtons(enabled = !busy, onGrade = ::submit)
+                        }
+                        undo?.let {
+                            TextButton(onClick = ::undoLast, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
+                                Text("撤销上次评分")
+                            }
+                        }
+                        if (revealed) key(row.kind, entry.word, entry.fetchedAt) { WordContent(database, entry, onSelection) }
                     }
                 }
             }
         }
-        undo?.let {
-            TextButton(onClick = ::undoLast, enabled = !busy, modifier = Modifier.align(Alignment.End)) {
-                Text("撤销上次评分")
-            }
+        if (error.isNotBlank()) {
+            Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp))
         }
-        if (revealed) key(row.kind, entry.word, entry.fetchedAt) { WordContent(database, entry, onSelection) }
+        if (showFixedGrades) {
+            HorizontalDivider(Modifier.padding(bottom = 6.dp))
+            ReviewGradeButtons(enabled = !busy, onGrade = ::submit)
+        }
+    }
+}
+
+@Composable
+private fun ReviewGradeButtons(enabled: Boolean, onGrade: (ReviewRating) -> Unit) {
+    val compactGrades = LocalConfiguration.current.screenWidthDp < 360 || LocalDensity.current.fontScale > 1.25f
+    val colors = MaterialTheme.colorScheme
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        ReviewRating.entries.chunked(if (compactGrades) 2 else 4).forEach { ratings ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ratings.forEach { rating ->
+                    OutlinedButton(
+                        onClick = { onGrade(rating) },
+                        enabled = enabled,
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = colors.surface,
+                            contentColor = colors.onSurface,
+                        ),
+                        border = BorderStroke(1.dp, colors.onSurfaceVariant.copy(alpha = if (enabled) 0.66f else 0.12f)),
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 12.dp),
+                    ) { Text(rating.label) }
+                }
             }
         }
     }
-    if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 12.dp))
 }
 
 

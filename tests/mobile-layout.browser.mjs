@@ -1,15 +1,16 @@
-export async function installMobileLayoutFixture(page, source) {
-  await page.evaluate(source => {
+export async function installMobileLayoutFixture(page, source, reviewCacheOnly = false) {
+  await page.evaluate(({ source, reviewCacheOnly }) => {
     const data = new Map();
     const menus = new Map();
     const now = Date.now();
+    if (reviewCacheOnly) data.set('lexi:v1:settings', { reviewCacheOnly });
     for (let index = 0; index < 60; index++) {
       const word = ['invading', 'override', 'dictation', 'discovery', 'curiosity', 'reflection'][index % 6]
         + (index < 6 ? '' : String.fromCharCode(97 + Math.floor(index / 6)));
       const entry = {
         word, fetchedAt: now, phonetic: '/test/', phoneticSource: 'youdao',
         wordForms: { base: word, forms: [] }, audio: '', sourceUrl: '', license: { name: '', url: '' },
-        meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A small moment of discovery.', example: 'Reading brings discovery. '.repeat(23) }] }],
+        meanings: [{ partOfSpeech: 'noun', definitions: [{ definition: 'A small moment of discovery.', example: 'Reading brings discovery. '.repeat(reviewCacheOnly ? 130 : 23) }] }],
         translation: '发现的瞬间', translationSource: '1. noun: A small moment of discovery.',
         translatedAt: now, youdaoTranslation: '发现；察觉', youdaoTranslatedAt: now
       };
@@ -33,7 +34,7 @@ export async function installMobileLayoutFixture(page, source) {
       .replace("attachShadow({ mode: 'closed' })", "attachShadow({ mode: 'open' })"))();
     window.__lexiShadow = document.getElementById('lexi-mobile-layout-test').shadowRoot;
     menus.get('打开 Lexi 学习中心')();
-  }, source);
+  }, { source, reviewCacheOnly });
 }
 
 export async function mobileLayoutMetrics(page) {
@@ -300,4 +301,56 @@ export async function checkMobileLibrarySheet(page, baseUrl, source) {
       && !root.querySelector('.main').inert && root.querySelectorAll('.detail-pane').length === 1;
   }), 'Book uses the same sheet and returns cleanly with Escape');
   return { originalListTop: before, ...after };
+}
+
+export async function checkReviewGradeBar(page, baseUrl, source) {
+  const results = [];
+  for (const [width, height] of [[320, 568], [390, 714], [1100, 800]]) {
+    const mobile = width < 1000;
+    await page.cdp('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile });
+    await page.cdp('Emulation.setTouchEmulationEnabled', { enabled: mobile });
+    await page.goto(baseUrl + '/reading');
+    await installMobileLayoutFixture(page, source, true);
+
+    const result = await page.evaluate(async () => {
+      const root = window.__lexiShadow;
+      const click = async (selector, label) => {
+        [...root.querySelectorAll(selector)].find(node => node.textContent.trim() === label).click();
+        await Promise.resolve();
+      };
+      await click('.tab', '复习');
+      await click('button', '开始复习');
+      const view = root.querySelector('.view');
+      const footer = root.querySelector('.review-grade-bar');
+      const word = view.querySelector('.review .word').textContent;
+      const inlineBeforeReveal = footer.hidden && !!view.querySelector('.review-grades');
+      await click('button', '显示释义');
+      const grades = [...footer.querySelectorAll('button')];
+      const positions = () => grades.map(button => button.getBoundingClientRect().toJSON());
+      const before = positions();
+      const example = view.querySelector('.review-answer .example');
+      const exampleTop = example.getBoundingClientRect().top;
+      view.scrollTop = view.scrollHeight;
+      const after = positions();
+      const scrolled = view.scrollTop > 0 && example.getBoundingClientRect().top < exampleTop;
+      const viewBox = view.getBoundingClientRect();
+      const studio = root.querySelector('.studio').getBoundingClientRect();
+      const visible = after.every(box => box.top >= viewBox.bottom - 1 &&
+        box.bottom <= studio.bottom && box.left >= studio.left && box.right <= studio.right);
+      const lastContentVisible = view.querySelector('.review .notice:last-child').getBoundingClientRect().bottom <= viewBox.bottom + 1;
+      const fixed = before.every((box, index) => box.top === after[index].top && box.left === after[index].left);
+      const labels = grades.map(button => button.textContent);
+      await click('.review-grade-bar button', '轻松');
+      return { inlineBeforeReveal, labels, scrolled, visible, lastContentVisible, fixed,
+        buttonHeight: Math.min(...after.map(box => box.height)),
+        nextCard: footer.hidden && view.scrollTop === 0 && view.querySelector('.review .word').textContent !== word };
+    });
+    if (!result.inlineBeforeReveal || result.labels.join('/') !== '忘记/困难/记得/轻松' ||
+      !result.scrolled || !result.visible || !result.lastContentVisible || !result.fixed || !result.nextCard ||
+      (mobile && result.buttonHeight < 44)) {
+      throw new Error('Review grades are not fixed and usable at ' + width + 'px: ' + JSON.stringify(result));
+    }
+    results.push({ width, ...result });
+  }
+  return results;
 }

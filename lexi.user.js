@@ -3308,6 +3308,10 @@ SOFTWARE.
     .main{min-width:0;display:flex;flex-direction:column}.top{padding:22px 26px;display:flex;align-items:center;gap:12px;border-bottom:1px solid var(--line)}.search{display:flex;gap:8px;flex:1;min-width:0}input,select{color:var(--ink);background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:9px 12px;min-width:0}input{width:100%}input::placeholder{color:var(--muted)}.view{padding:24px 26px;overflow:auto;min-height:0;flex:1}.heading{font-size:24px;letter-spacing:-.5px;margin:0;font-weight:650}.subheading{font-size:13px;color:var(--muted);margin:5px 0 22px}.split{display:grid;grid-template-columns:240px minmax(0,1fr);gap:24px}.list{display:flex;flex-direction:column;gap:6px;margin-top:12px;max-height:440px;overflow:auto;padding:4px}.item{display:block;width:100%;text-align:left;padding:11px 12px;border-radius:12px;background:transparent;border:1px solid transparent;color:var(--ink)}.item:hover{background:var(--surface)}.item.active{background:var(--tint);border-color:var(--line)}.item .term{font:22px Georgia,serif}.detail{min-width:0}.detail .word{margin-top:8px}.empty{color:var(--muted);text-align:center;padding:45px 15px;font-size:14px}.section{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px;margin:16px 0}.section h3{margin:0 0 14px;font-size:15px}.setting{display:flex;justify-content:space-between;align-items:center;gap:14px;margin:16px 0}.setting input{width:18px;height:18px;accent-color:var(--accent)}.notice{font-size:12px;color:var(--muted);margin-top:12px}.review{text-align:center;max-width:540px;margin:25px auto}.review .word{font-size:54px;margin:35px 0 12px}.review-answer{text-align:left;margin:25px 0}.stats{display:flex;gap:12px;margin:24px 0}.stat{flex:1;padding:18px;background:var(--surface);border:1px solid var(--line);border-radius:15px}.stat strong{display:block;font:32px Georgia,serif;color:var(--accent)}.toast{pointer-events:auto;position:fixed;left:50%;bottom:25px;transform:translateX(-50%);max-width:calc(100vw - 32px);background:var(--ink);color:var(--surface);padding:12px 20px;border-radius:12px;box-shadow:0 5px 25px #0002;z-index:2}
     .review-grades{display:grid;grid-template-columns:repeat(4,minmax(0,68px)) 40px;justify-content:center;gap:14px;margin:12px 0}
     .review-grades .button{min-width:0;padding-inline:0}
+    .review-grade-bar{flex-shrink:0;padding:12px 26px;background:var(--surface);border-top:1px solid var(--line)}
+    .review-grade-bar .review-grades{grid-template-columns:repeat(4,minmax(0,68px));margin:0}
+    .review-card-heading{display:grid;grid-template-columns:44px minmax(0,1fr) 44px;align-items:center;gap:6px}
+    .review-card-heading>.muted{grid-column:2}.review-card-heading>.review-grade-help{min-height:44px}
     .review-grade-help{display:grid;place-items:center;align-self:stretch;padding:0;color:var(--accent);background:transparent}
     .review-grade-help:hover,.review-grade-help[aria-expanded="true"]{background:var(--tint)}
     .review-grade-help span{display:grid;place-items:center;width:18px;height:18px;border:1px solid currentColor;border-radius:50%;font-size:12px;font-weight:650;line-height:1}
@@ -3458,6 +3462,7 @@ SOFTWARE.
     .compact .source{margin-top:12px;padding-top:8px}.compact .lookup-bar{margin-bottom:10px}
     .compact .review{margin:10px auto}.compact .review .word{font-size:32px;margin:12px 0 8px}.compact .review-answer{margin:14px 0}
     .compact .review-grades{gap:6px}.compact .review-grades .button{min-height:44px;padding-inline:0}
+    .compact .review-grade-bar{padding:6px 10px}
     .compact .review-grade-guide{padding:10px 12px}
     .compact .recall-prompt{padding:10px;margin:14px 0 6px}
     .compact .stats{gap:6px;margin:12px 0}.compact .stat{min-width:90px;padding:8px}.compact .stat strong{font-size:26px}
@@ -3516,6 +3521,8 @@ SOFTWARE.
   top.append(form, syncShortcut, button('×', closeStudio, 'icon close-studio', '关闭学习中心'));
   const view = el('div', 'view');
   view.tabIndex = -1;
+  const reviewGradeBar = el('div', 'review-grade-bar');
+  reviewGradeBar.hidden = true;
   const toast = el('div', 'toast');
   toast.setAttribute('role', 'status');
   toast.setAttribute('aria-live', 'polite');
@@ -3572,7 +3579,7 @@ SOFTWARE.
   let readingFadeTimer;
   let readingFrame = null;
   const readingObserver = typeof MutationObserver === 'function' ? new MutationObserver(scheduleReadingMarkerUpdate) : null;
-  main.append(top, view);
+  main.append(top, view, reviewGradeBar);
   studio.append(sidebar, main);
   overlay.append(studio);
   app.append(readingMarks, launcher, readingReturn, popover, overlay, selectionAction, wordChoice, toast);
@@ -4325,6 +4332,7 @@ SOFTWARE.
   }
   function restoreFrame(target, frame) {
     target.replaceChildren(...frame.nodes);
+    if (target === view && !internalLookup) reviewGradeBar.hidden = !reviewGradeBar.children.length;
     for (const { node, top, left } of frame.scroll) { node.scrollTop = top; node.scrollLeft = left; }
     refreshStarButtons();
   }
@@ -4356,10 +4364,11 @@ SOFTWARE.
     target.querySelector('.lookup-back')?.focus({ preventScroll: true });
   }
   function internalResult(target, ...nodes) {
-    const focused = target.contains(shadow.activeElement);
+    const focused = target.contains(shadow.activeElement) || (target === view && reviewGradeBar.contains(shadow.activeElement));
     const bar = el('div', 'bar lookup-bar');
     bar.append(button('← 返回 ' + internalLookup.frames.at(-1).word, returnInternalLookup, 'button lookup-back'));
     if (target === popover) bar.append(scopeMenu(), button('×', closePopover, 'icon', '关闭查词卡'));
+    if (target === view) reviewGradeBar.hidden = true;
     target.replaceChildren(bar, ...nodes);
     target.scrollTop = 0;
     if (target === popover) positionPopover(null, true);
@@ -5042,6 +5051,8 @@ SOFTWARE.
     view.classList.toggle('library', screen === 'history' || screen === 'book');
     view.classList.toggle('scope-view', screen === 'sites');
     view.replaceChildren();
+    reviewGradeBar.replaceChildren();
+    reviewGradeBar.hidden = true;
     if (screen === 'settings') { renderSettings(); return; }
     refreshSyncStatus();
     if (screen === 'sites') { renderSites(); return; }
@@ -5376,6 +5387,7 @@ SOFTWARE.
   function startRound() {
     review.start();
     render();
+    view.scrollTop = 0;
   }
   function showAnswer(entry) {
     if (review.reveal(entry)) render();
@@ -5385,6 +5397,7 @@ SOFTWARE.
     if (!result) return;
     if (result !== 'expired') stopAudio();
     render();
+    if (result !== 'expired') view.scrollTop = 0;
     if (result === 'saved') notify();
     else if (result === 'stale') message('该词已在其他页面更新，已跳过');
     else if (result === 'paused') message('反向卡已暂停，已跳过');
@@ -5398,6 +5411,7 @@ SOFTWARE.
       render(); message('该词已在其他页面更新，无法撤销'); return;
     }
     stopAudio(); render();
+    view.scrollTop = 0;
     notify();
     message(`已撤销 ${result.word} 的评分`);
   }
@@ -5570,7 +5584,20 @@ SOFTWARE.
     const chinese = recall ? chineseText(wordEntry).trim() : '';
     const direction = !recall ? '看英文想含义' : chinese ? '反向 · 看中文想英文' : '反向 · 看英文释义想单词';
     const card = el('div', 'review');
-    card.append(el('div', 'muted', `${direction} · ${STUDY_STATES[stateOf(record)]} · 本轮剩余 ${review.remaining}`));
+    const status = el('div', 'muted', `${direction} · ${STUDY_STATES[stateOf(record)]} · 本轮剩余 ${review.remaining}`);
+    const guide = el('section', 'review-grade-guide');
+    guide.id = 'review-grade-guide';
+    const help = button('', () => setReviewGradeGuide(help, guide, guide.hidden), 'icon review-grade-help', '评分说明');
+    help.setAttribute('aria-controls', guide.id);
+    setReviewGradeGuide(help, guide, false);
+    const mark = el('span', '', '?');
+    mark.setAttribute('aria-hidden', 'true');
+    help.append(mark);
+    if (answer) {
+      const heading = el('div', 'review-card-heading');
+      heading.append(status, help);
+      card.append(heading, guide);
+    } else card.append(status);
     if (isLeech(record)) card.append(el('p', 'notice leech', `难记词：已忘记 ${record.fsrs.lapses} 次。试试结合原句、词根或自己造句。`));
     const context = savedContexts().get(word);
     let focusTarget;
@@ -5625,14 +5652,6 @@ SOFTWARE.
       card.append(back);
     }
     const actions = el('div', 'review-grades');
-    const guide = el('section', 'review-grade-guide');
-    guide.id = 'review-grade-guide';
-    const help = button('', () => setReviewGradeGuide(help, guide, guide.hidden), 'icon review-grade-help', '评分说明');
-    help.setAttribute('aria-controls', guide.id);
-    setReviewGradeGuide(help, guide, false);
-    const mark = el('span', '', '?');
-    mark.setAttribute('aria-hidden', 'true');
-    help.append(mark);
     const grades = el('dl');
     for (const [index, [grade, label, hint, effect]] of [
       ['again', '忘记', '没想起来，或答案不正确', '新词回到第一个学习步骤；已学词记一次遗忘，短间隔重学。'],
@@ -5652,10 +5671,15 @@ SOFTWARE.
       row.append(term, detail);
       grades.append(row);
     }
-    actions.append(help);
     guide.append(el('h3', '', '怎么给这次回忆评分？'), el('p', 'muted', '按这次回忆的表现选择，不是按单词本身的难度。'), grades,
       el('p', 'muted grade-note', '具体复习时间取决于这张卡的学习阶段、复习记录和目标记得率。'));
-    card.append(actions, guide);
+    if (answer) {
+      reviewGradeBar.append(actions);
+      reviewGradeBar.hidden = false;
+    } else {
+      actions.append(help);
+      card.append(actions, guide);
+    }
     if (review.undoWord) {
       const extra = el('div', 'actions review-actions');
       extra.append(undoButton());
